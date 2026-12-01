@@ -26,6 +26,9 @@ type Config struct {
 	GitHubUsername string
 	// OrgAllowlist is the set of GitHub organizations this deployment watches (REQ-009).
 	OrgAllowlist map[string]bool
+	// NotifierType selects which chat destination delivers notifications.
+	// Empty is equivalent to "slack", the only implementation today.
+	NotifierType string
 	// Slack is the notification delivery configuration (REQ-013/REQ-014).
 	Slack slack.Config
 	// ThreadStoreTableName is the DynamoDB table used to group a PR's
@@ -61,6 +64,13 @@ func Load() (Config, error) {
 		if org != "" {
 			cfg.OrgAllowlist[org] = true
 		}
+	}
+
+	cfg.NotifierType = os.Getenv("NOTIFIER_TYPE")
+	switch cfg.NotifierType {
+	case "", "slack":
+	default:
+		errs = append(errs, fmt.Sprintf("NOTIFIER_TYPE=%q (must be %q)", cfg.NotifierType, "slack"))
 	}
 
 	method := slack.Method(req("SLACK_DELIVERY_METHOD"))

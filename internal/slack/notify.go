@@ -14,6 +14,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier"
 )
 
 // Method selects which Slack delivery mechanism a Config uses.
@@ -48,6 +50,8 @@ type Notifier struct {
 	postMessageURL   string
 	updateMessageURL string
 }
+
+var _ notifier.Notifier = (*Notifier)(nil)
 
 func New(cfg Config) (*Notifier, error) {
 	switch cfg.Method {
@@ -84,31 +88,27 @@ func NewForTesting(cfg Config, postMessageURL, updateMessageURL string) (*Notifi
 	return n, nil
 }
 
-// Result is what a delivery attempt returns. ThreadTS is the Slack
-// timestamp of the message that was sent, usable as a future thread_ts to
-// reply into the same thread — but it's only ever populated for
-// MethodBotToken; MethodIncomingWebhook always returns an empty ThreadTS
-// since Slack's incoming webhook response carries no message identity.
-type Result struct {
-	ThreadTS string
-}
-
 // Send delivers text via whichever method the Notifier was configured
 // with. threadTS, if non-empty, posts text as a reply within that
 // existing thread (bot token delivery only — ignored for incoming
-// webhooks, which always post a new flat message).
-func (n *Notifier) Send(ctx context.Context, text, threadTS string) (Result, error) {
+// webhooks, which always post a new flat message). The returned
+// Result.ThreadTS is the Slack timestamp of the message that was sent,
+// usable as a future thread_ts to reply into the same thread — but it's
+// only ever populated for MethodBotToken; MethodIncomingWebhook always
+// returns an empty ThreadTS since Slack's incoming webhook response
+// carries no message identity.
+func (n *Notifier) Send(ctx context.Context, text, threadTS string) (notifier.Result, error) {
 	switch n.cfg.Method {
 	case MethodBotToken:
 		return n.sendViaBotToken(ctx, text, threadTS)
 	case MethodIncomingWebhook:
-		return Result{}, n.sendViaWebhook(ctx, text)
+		return notifier.Result{}, n.sendViaWebhook(ctx, text)
 	default:
-		return Result{}, fmt.Errorf("slack: unknown delivery method %q", n.cfg.Method)
+		return notifier.Result{}, fmt.Errorf("slack: unknown delivery method %q", n.cfg.Method)
 	}
 }
 
-func (n *Notifier) sendViaBotToken(ctx context.Context, text, threadTS string) (Result, error) {
+func (n *Notifier) sendViaBotToken(ctx context.Context, text, threadTS string) (notifier.Result, error) {
 	payload := map[string]string{
 		"channel": n.cfg.Target,
 		"text":    text,
@@ -118,19 +118,19 @@ func (n *Notifier) sendViaBotToken(ctx context.Context, text, threadTS string) (
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return Result{}, err
+		return notifier.Result{}, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, n.postMessageURL, bytes.NewReader(body))
 	if err != nil {
-		return Result{}, err
+		return notifier.Result{}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+n.cfg.BotToken)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
 
 	resp, err := n.httpClient.Do(req)
 	if err != nil {
-		return Result{}, err
+		return notifier.Result{}, err
 	}
 	defer resp.Body.Close()
 
@@ -140,12 +140,12 @@ func (n *Notifier) sendViaBotToken(ctx context.Context, text, threadTS string) (
 		TS    string `json:"ts"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return Result{}, fmt.Errorf("slack: decode chat.postMessage response: %w", err)
+		return notifier.Result{}, fmt.Errorf("slack: decode chat.postMessage response: %w", err)
 	}
 	if !out.OK {
-		return Result{}, fmt.Errorf("slack: chat.postMessage failed: %s", out.Error)
+		return notifier.Result{}, fmt.Errorf("slack: chat.postMessage failed: %s", out.Error)
 	}
-	return Result{ThreadTS: out.TS}, nil
+	return notifier.Result{ThreadTS: out.TS}, nil
 }
 
 // Update edits a previously sent message's text in place via chat.update
