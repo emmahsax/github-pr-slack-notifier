@@ -17,6 +17,7 @@ import (
 
 	"github.com/emmahsax/github-pr-slack-notifier/internal/config"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/githubapp"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/slack"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/threadstore"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/webhook"
@@ -35,15 +36,22 @@ type installationClientFunc func(ctx context.Context, installationID int64) (*gi
 
 type Handler struct {
 	cfg             config.Config
-	notifier        *slack.Notifier
+	notifier        notifier.Notifier
 	threadStore     threadstore.Store // nil when threading isn't configured (incoming webhook delivery)
 	installationFor installationClientFunc
 }
 
 func New(cfg config.Config) (*Handler, error) {
-	notifier, err := slack.New(cfg.Slack)
-	if err != nil {
-		return nil, err
+	var n notifier.Notifier
+	switch cfg.NotifierType {
+	case "slack", "":
+		slackNotifier, err := slack.New(cfg.Slack)
+		if err != nil {
+			return nil, err
+		}
+		n = slackNotifier
+	default:
+		return nil, fmt.Errorf("handler: unknown notifier type %q", cfg.NotifierType)
 	}
 
 	var store threadstore.Store
@@ -58,7 +66,7 @@ func New(cfg config.Config) (*Handler, error) {
 		store = threadstore.NewDynamoDBStore(dynamodb.NewFromConfig(awsCfg), cfg.ThreadStoreTableName)
 	}
 
-	h := &Handler{cfg: cfg, notifier: notifier, threadStore: store}
+	h := &Handler{cfg: cfg, notifier: n, threadStore: store}
 	h.installationFor = h.defaultInstallationClient
 	return h, nil
 }
