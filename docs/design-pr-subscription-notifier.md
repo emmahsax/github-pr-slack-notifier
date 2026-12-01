@@ -1,7 +1,7 @@
 ---
 title: PR Subscription Slack Notifier
 date_created: 2026-08-31
-last_updated: 2026-10-30
+last_updated: 2026-12-01
 owner: emmahsax (personal project)
 authored_by: Claude Code (Anthropic AI coding agent), directed interactively by the owner
 tags: [design, architecture, infrastructure, github, slack, lambda]
@@ -145,6 +145,20 @@ Used to compute subscription state (REQ-001) at event time:
   > *@reviewer1* commented: Looks good to me
   ```
 - **REQ-018**: When a PR's title changes (a GitHub `pull_request` webhook with `action: "edited"` and a `changes.title` key — GitHub omits keys in `changes` for anything that didn't change, so this is how a title-specific edit is distinguished from other edits like a base-branch change), and a Slack thread already exists for that PR (bot-token delivery only — see REQ-015/REQ-017), the system MUST update that thread's header message in place (via Slack's `chat.update`) to reflect the new title. This requires no subscription check and sends no new message — only the existing header's text changes. If no thread exists yet for that PR, or delivery is incoming-webhook, this MUST be a silent no-op — with incoming-webhook delivery specifically, this means previously sent messages are NEVER retroactively rewritten; each REQ-017 flat message reflects only the title at the moment that specific message was sent, and a later title change only affects the next message sent, not any already-delivered ones.
+
+### Internal Architecture: Provider / Notifier Abstraction
+
+No requirements changed by this section — it documents an internal restructuring, not new behavior. Same webhook payloads in, same notification text out.
+
+The codebase is split behind two Go interfaces so a second git-hosting platform or chat destination can be added without touching the notification-rule logic in `internal/handler`:
+
+- **`internal/provider.Provider`** (`internal/provider/provider.go`) — the git-hosting platform side: `WebhookMeta` (extracts the event-type/signature values from whatever header names a provider's webhook delivery uses), `VerifyWebhook`, `ParseEvent` (decodes a provider's raw webhook body into the normalized `provider.Event`), and `Client` (builds an authenticated API client scoped to an opaque, provider-defined `AuthRef` — a GitHub App installation ID, for the one implementation that exists today). `internal/provider.Client` is the minimal PR-data API surface (`PullRequest`, `PullRequestCommits`, `PullRequestReviews`, `IssueComments`, `ReviewComments`) the subscription rule and handler need, regardless of which git host is behind it. `internal/provider.IsSubscribed` (REQ-001's rule) is implemented once, against this interface, so it runs unchanged for any future provider. `internal/provider/github` is the only implementation today — a straight move of the previous `internal/githubapp` package, plus the webhook-payload-to-`Event` mapping that previously lived inline in `internal/handler`.
+- **`internal/notifier.Notifier`** — the chat-destination side: `Send(ctx, text, threadTS) (Result, error)` and `Update(ctx, ts, text) error`, both already opaque-string in/out (no Slack-specific types in the interface). `internal/slack` is the only implementation today.
+- **`config.Config`** gained `ProviderType`/`NotifierType` selector fields (env vars `PROVIDER_TYPE`/`NOTIFIER_TYPE`), both optional and defaulting to the only valid value today (`"github"`/`"slack"`) — no existing deployment's environment needs to change.
+
+**Known leak, deliberately not fixed here**: `internal/handler`'s `buildHeader`/`notify` still hardcode Slack mrkdwn syntax (`*bold*`, `<url|text>` links) directly in the otherwise provider/notifier-agnostic handler layer. Fixing this needs a second `Notifier` implementation's actual formatting needs to inform the right abstraction (a notifier-side formatting hook vs. a markdown-flavor parameter) — premature to guess at with only Slack implemented. Must be resolved before a Discord/Teams notifier is built.
+
+**What this unlocks, not yet built**: a second `internal/provider/*` implementation (e.g. Forgejo) or a second `internal/notifier` implementation (e.g. Discord/Teams) is now structurally a sibling addition — a new package plus one new `case` in `Handler.New`'s provider/notifier selection — with no expected changes to `internal/handler`, `internal/provider`, or the `internal/notifier` interface itself.
 
 ### Configuration Contract (Terraform module inputs — as implemented)
 
@@ -309,3 +323,4 @@ Known gaps, deliberately deferred rather than built into v1. Each includes why i
 
 - **FUT-001: Renewal / dead-man's-switch mechanism.** The kill-switch design (SEC-001, SEC-003) assumes *someone* — the user themself, or a remaining org admin — knows to go uninstall the GitHub App or destroy the Terraform-managed resources. If the user is offboarded without notice and nobody else is aware this tool exists, webhook processing and Slack notifications could continue indefinitely with no one prompted to check. A renewal mechanism would require the deploying user to periodically confirm they're still around (e.g., a scheduled reminder they must acknowledge, or a small CLI/script that bumps a "last renewed" timestamp in a datastore); a scheduled check (e.g. daily EventBridge-triggered Lambda) would compare that timestamp against a threshold (e.g. 30–45 days) and, if exceeded, either alert a shared channel or automatically disable notification delivery. **Deferred because**: the tool's blast radius is low (read-only GitHub access, Slack-only output, negligible AWS cost — an unnoticed instance is a hygiene issue, not a security incident), and the immediate mitigation adopted instead was informing a teammate/manager of the tool's existence and teardown steps out-of-band, so the auto-generated resource tags (GUD-004) have at least one other person primed to act on them. Worth revisiting if this pattern is reused for a tool with a larger blast radius.
 - **FUT-002: Multi-user support.** Currently single-user (REQ-010) — notifies exactly one GitHub username per deployment. Supporting more than one user would require, at minimum, iterating the subscription check per configured user and either multiple Slack targets or a shared channel with per-user @-mentions.
+- **Not a FUT item, already unblocked**: the Section 4 "Internal Architecture: Provider / Notifier Abstraction" restructuring means a second git-hosting platform (e.g. Forgejo) or a second chat destination (e.g. Discord/Teams) is now a structurally straightforward addition — but neither is implemented yet.

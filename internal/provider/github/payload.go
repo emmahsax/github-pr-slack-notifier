@@ -1,13 +1,13 @@
-package handler
+package github
 
-import "github.com/emmahsax/github-pr-slack-notifier/internal/githubapp"
+import "github.com/emmahsax/github-pr-slack-notifier/internal/provider"
 
 // Repository is the subset of GitHub's repository object present on every
 // webhook payload this notifier handles.
 type Repository struct {
-	Name    string         `json:"name"`
-	Owner   githubapp.User `json:"owner"`
-	HTMLURL string         `json:"html_url"`
+	Name    string        `json:"name"`
+	Owner   provider.User `json:"owner"`
+	HTMLURL string        `json:"html_url"`
 }
 
 // Installation identifies which GitHub App installation delivered an event,
@@ -26,23 +26,23 @@ type IssueCommentEvent struct {
 		PullRequest *struct{} `json:"pull_request"`
 	} `json:"issue"`
 	Comment struct {
-		User    githubapp.User `json:"user"`
-		Body    string         `json:"body"`
-		HTMLURL string         `json:"html_url"`
+		User    provider.User `json:"user"`
+		Body    string        `json:"body"`
+		HTMLURL string        `json:"html_url"`
 	} `json:"comment"`
-	Repository   Repository     `json:"repository"`
-	Installation Installation   `json:"installation"`
-	Sender       githubapp.User `json:"sender"`
+	Repository   Repository    `json:"repository"`
+	Installation Installation  `json:"installation"`
+	Sender       provider.User `json:"sender"`
 }
 
 // PullRequestReviewEvent is the payload for the "pull_request_review" event.
 type PullRequestReviewEvent struct {
-	Action       string                `json:"action"`
-	Review       githubapp.Review      `json:"review"`
-	PullRequest  githubapp.PullRequest `json:"pull_request"`
-	Repository   Repository            `json:"repository"`
-	Installation Installation          `json:"installation"`
-	Sender       githubapp.User        `json:"sender"`
+	Action       string               `json:"action"`
+	Review       provider.Review      `json:"review"`
+	PullRequest  provider.PullRequest `json:"pull_request"`
+	Repository   Repository           `json:"repository"`
+	Installation Installation         `json:"installation"`
+	Sender       provider.User        `json:"sender"`
 }
 
 // PullRequestReviewCommentEvent is the payload for the
@@ -55,14 +55,14 @@ type PullRequestReviewEvent struct {
 type PullRequestReviewCommentEvent struct {
 	Action  string `json:"action"`
 	Comment struct {
-		User    githubapp.User `json:"user"`
-		Body    string         `json:"body"`
-		HTMLURL string         `json:"html_url"`
+		User    provider.User `json:"user"`
+		Body    string        `json:"body"`
+		HTMLURL string        `json:"html_url"`
 	} `json:"comment"`
-	PullRequest  githubapp.PullRequest `json:"pull_request"`
-	Repository   Repository            `json:"repository"`
-	Installation Installation          `json:"installation"`
-	Sender       githubapp.User        `json:"sender"`
+	PullRequest  provider.PullRequest `json:"pull_request"`
+	Repository   Repository           `json:"repository"`
+	Installation Installation         `json:"installation"`
+	Sender       provider.User        `json:"sender"`
 }
 
 // PullRequestEvent is the payload for the "pull_request" event, covering
@@ -83,8 +83,8 @@ type PullRequestEvent struct {
 	Label struct {
 		Name string `json:"name"`
 	} `json:"label"`
-	PullRequest  githubapp.PullRequest `json:"pull_request"`
-	Repository   Repository            `json:"repository"`
-	Installation Installation          `json:"installation"`
-	Sender       githubapp.User        `json:"sender"`
+	PullRequest  provider.PullRequest `json:"pull_request"`
+	Repository   Repository           `json:"repository"`
+	Installation Installation         `json:"installation"`
+	Sender       provider.User        `json:"sender"`
 }
