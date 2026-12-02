@@ -19,5 +19,10 @@ type Config struct {
 	// api.github.com. Webhook payload shapes, signature format, and event
 	// vocabulary are identical to github.com — only the REST API base
 	// differs for a self-hosted/Enterprise instance.
+	//
+	// UNTESTED against a real GitHub Enterprise Server instance — written
+	// from GitHub's documented API base path convention, not verified
+	// against a live GHES deployment. Confirm the exact path format (and
+	// whether anything else actually differs) before relying on this.
 	BaseURL string
 }
