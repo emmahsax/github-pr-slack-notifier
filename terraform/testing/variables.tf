@@ -15,6 +15,6 @@ variable "slack_delivery_method" {
 }
 
 variable "slack_target" {
-  type    = string
   default = ""
+  type    = string
 }

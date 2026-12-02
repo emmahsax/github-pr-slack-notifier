@@ -5,18 +5,18 @@ variable "function_name" {
 }
 
 variable "git_providers" {
-  description = "Every git-hosting platform instance this deployment watches, simultaneously — at least one required. Each entry's `type` (\"github\" or \"forgejo\") selects which fields apply: github uses app_id/app_private_key/webhook_secret/username/org_allowlist, plus an optional base_url for a GitHub Enterprise Server instance (empty means api.github.com); forgejo uses base_url (required)/token/webhook_secret/username/org_allowlist. One wide object type covers both since Terraform requires a single uniform schema per list element; unused fields for a given type are simply left at their empty default. `name` is a free-form identifier (defaults to `type` if left empty) used only to namespace thread-store state between instances — never parsed. Marked sensitive as a whole because app_private_key/webhook_secret/token are real secrets — Terraform can't mark sensitivity per-attribute within an object, so this also hides non-secret sibling attributes (name, type, username, org_allowlist, app_id) from plan output by default; locals.tf unwraps the first entry's username via nonsensitive() specifically because it also feeds the non-sensitive function_name default and Description/Owner tags (GUD-004/GUD-006)."
+  description = "Every git-hosting platform instance this deployment watches, simultaneously — at least one required. Each entry's `type` (\"github\" or \"forgejo\") selects which fields apply: github uses app_id/app_private_key/org_allowlist/username/webhook_secret, plus an optional base_url for a GitHub Enterprise Server instance (empty means api.github.com); forgejo uses base_url (required)/org_allowlist/token/username/webhook_secret. One wide object type covers both since Terraform requires a single uniform schema per list element; unused fields for a given type are simply left at their empty default. `name` is a free-form identifier (defaults to `type` if left empty) used only to namespace thread-store state between instances — never parsed. Marked sensitive as a whole because app_private_key/webhook_secret/token are real secrets — Terraform can't mark sensitivity per-attribute within an object, so this also hides non-secret sibling attributes (app_id, name, org_allowlist, type, username) from plan output by default; locals.tf unwraps the first entry's username via nonsensitive() specifically because it also feeds the non-sensitive function_name default and Description/Owner tags (GUD-004/GUD-006)."
   sensitive   = true
   type = list(object({
-    name            = optional(string, "")
-    type            = string
     app_id          = optional(string, "")
     app_private_key = optional(string, "")
     base_url        = optional(string, "")
-    username        = optional(string, "")
+    name            = optional(string, "")
     org_allowlist   = optional(list(string), [])
-    webhook_secret  = optional(string, "")
     token           = optional(string, "")
+    type            = string
+    username        = optional(string, "")
+    webhook_secret  = optional(string, "")
   }))
 
   validation {
@@ -34,40 +34,6 @@ variable "git_providers" {
   validation {
     condition     = alltrue([for p in var.git_providers : p.type != "forgejo" || (p.base_url != "" && p.token != "" && p.webhook_secret != "" && p.username != "")])
     error_message = "Each forgejo-type git_providers entry requires base_url, token, webhook_secret, and username."
-  }
-}
-
-variable "notifiers" {
-  description = "Every chat destination this deployment fans a notification out to, simultaneously — at least one required. `type` is \"slack\" (the only implementation today). `delivery_method` is \"bot_token\" (chat.postMessage, supports threading per REQ-015 — requires bot_token/target) or \"incoming_webhook\" (fixed-channel webhook, always flat messages per REQ-017 — requires webhook_url). Marked sensitive as a whole for the same reason as git_providers (bot_token/webhook_url are real secrets)."
-  sensitive   = true
-  type = list(object({
-    name            = optional(string, "")
-    type            = string
-    delivery_method = optional(string, "")
-    bot_token       = optional(string, "")
-    target          = optional(string, "")
-    webhook_url     = optional(string, "")
-  }))
-
-  validation {
-    condition     = length(var.notifiers) > 0
-    error_message = "At least one notifiers entry is required."
-  }
-  validation {
-    condition     = alltrue([for n in var.notifiers : n.type == "slack"])
-    error_message = "Each notifiers[].type must be \"slack\" (the only implementation today)."
-  }
-  validation {
-    condition     = alltrue([for n in var.notifiers : contains(["bot_token", "incoming_webhook"], n.delivery_method)])
-    error_message = "Each notifiers[].delivery_method must be \"bot_token\" or \"incoming_webhook\"."
-  }
-  validation {
-    condition     = alltrue([for n in var.notifiers : n.delivery_method != "bot_token" || (n.bot_token != "" && n.target != "")])
-    error_message = "Each bot_token notifiers entry requires bot_token and target."
-  }
-  validation {
-    condition     = alltrue([for n in var.notifiers : n.delivery_method != "incoming_webhook" || n.webhook_url != ""])
-    error_message = "Each incoming_webhook notifiers entry requires webhook_url."
   }
 }
 
@@ -91,6 +57,40 @@ variable "lambda_source" {
     github_release_version = optional(string)
     zip_path               = optional(string, "../../dist/lambda.zip")
   })
+}
+
+variable "notifiers" {
+  description = "Every chat destination this deployment fans a notification out to, simultaneously — at least one required. `type` is \"slack\" (the only implementation today). `delivery_method` is \"bot_token\" (chat.postMessage, supports threading per REQ-015 — requires bot_token/target) or \"incoming_webhook\" (fixed-channel webhook, always flat messages per REQ-017 — requires webhook_url). Marked sensitive as a whole for the same reason as git_providers (bot_token/webhook_url are real secrets)."
+  sensitive   = true
+  type = list(object({
+    bot_token       = optional(string, "")
+    delivery_method = optional(string, "")
+    name            = optional(string, "")
+    target          = optional(string, "")
+    type            = string
+    webhook_url     = optional(string, "")
+  }))
+
+  validation {
+    condition     = length(var.notifiers) > 0
+    error_message = "At least one notifiers entry is required."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : n.type == "slack"])
+    error_message = "Each notifiers[].type must be \"slack\" (the only implementation today)."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : contains(["bot_token", "incoming_webhook"], n.delivery_method)])
+    error_message = "Each notifiers[].delivery_method must be \"bot_token\" or \"incoming_webhook\"."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : n.delivery_method != "bot_token" || (n.bot_token != "" && n.target != "")])
+    error_message = "Each bot_token notifiers entry requires bot_token and target."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : n.delivery_method != "incoming_webhook" || n.webhook_url != ""])
+    error_message = "Each incoming_webhook notifiers entry requires webhook_url."
+  }
 }
 
 variable "tags" {

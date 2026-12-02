@@ -47,13 +47,13 @@ Incoming-webhook delivery can't thread (Slack's incoming webhooks never return a
 
 Pick one delivery method:
 
-- **Bot token** (`slack.delivery_method = "bot_token"`), recommended if you want threading:
+- **Bot token** (a `notifiers` entry with `delivery_method = "bot_token"`), recommended if you want threading:
   1. Create a Slack channel for your PR notifications (e.g. `#emmahsax-prs`).
   2. Create a Slack App with a bot token scoped to `chat:write`, install it to your workspace, and invite the bot user into that channel.
-  3. Get the channel's ID (right-click the channel → View channel details, or `#channel-name` in a browser URL bar resolves to a `C...` ID) and set `slack.target` to it.
-- **Incoming webhook** (`slack.delivery_method = "incoming_webhook"`): create a Slack incoming webhook for whichever channel you want notifications in. Simpler to set up, but every message is flat (no threading — see "How it works").
+  3. Get the channel's ID (right-click the channel → View channel details, or `#channel-name` in a browser URL bar resolves to a `C...` ID) and set that entry's `target` to it.
+- **Incoming webhook** (a `notifiers` entry with `delivery_method = "incoming_webhook"`): create a Slack incoming webhook for whichever channel you want notifications in. Simpler to set up, but every message is flat (no threading — see "How it works").
 
-Same as the GitHub secrets: pass the resulting token/URL to the module as `slack.credential`, sourced however your Terraform setup manages secrets.
+Same as the GitHub secrets: pass the resulting token/URL to that `notifiers` entry's `bot_token` or `webhook_url` field, sourced however your Terraform setup manages secrets.
 
 ## Building Locally
 
@@ -102,12 +102,12 @@ module "pr_slack_notifier" {
   # Configuration Contract for the full per-type field reference (e.g. a
   # Forgejo entry, or a GitHub Enterprise Server entry via base_url).
   git_providers = [{
-    type            = "github"
     app_id          = "123456"
     app_private_key = data.aws_ssm_parameter.github_app_private_key.value
-    webhook_secret  = data.aws_ssm_parameter.github_webhook_secret.value
     org_allowlist   = ["my-org"]
+    type            = "github"
     username        = "emmahsax"
+    webhook_secret  = data.aws_ssm_parameter.github_webhook_secret.value
   }]
 
   # Optional — see "Providing the Lambda's code" below. Omit lambda_source
@@ -125,10 +125,10 @@ module "pr_slack_notifier" {
   }
 
   notifiers = [{
-    type            = "slack"
-    delivery_method = "bot_token"
     bot_token       = data.aws_ssm_parameter.slack_credential.value
+    delivery_method = "bot_token"
     target          = "C0123456789"
+    type            = "slack"
   }]
 }
 ```
