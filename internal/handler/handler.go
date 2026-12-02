@@ -123,18 +123,46 @@ func New(cfg config.Config) (*Handler, error) {
 }
 
 // WebhookMeta extracts the event-type and signature values from the raw
-// request headers, trying each configured provider instance's own header
-// names in turn. Safe because distinct provider types (and GitHub
-// Enterprise, which uses github.com's own header names) never share
-// header names, so at most one instance's extraction ever yields a
-// non-empty result for a given delivery.
-func (h *Handler) WebhookMeta(headers map[string]string) (eventType, signature string) {
+// request headers and body, trying each configured provider instance's own
+// header-extraction-and-verification pair together, never one instance's
+// header format paired with a different instance's secret.
+//
+// This used to extract headers once globally (first provider whose header
+// names matched, independent of whether its secret actually verified) and
+// let Handle's own matchProvider try every secret against that one
+// extracted value. That broke in practice: a real Forgejo webhook delivery
+// also carries X-GitHub-Event/X-Hub-Signature-256 (and X-Gitea-*/X-Gogs-*)
+// headers alongside its own X-Forgejo-* ones, for drop-in compatibility
+// with tools expecting those formats. With a GitHub provider instance
+// configured first, its header extraction matched first (wrong — it's a
+// Forgejo delivery), handing Handle a GitHub-formatted signature string
+// that was never going to verify against either secret: wrong secret for
+// GitHub's own, and an unparseable "sha256="-prefixed string for Forgejo's
+// hex-only verifier. Every instance's own (extract, verify) pair is now
+// tried together so this can't happen regardless of configured order.
+//
+// If no instance's extraction-and-verification both succeed, falls back to
+// the first instance whose header names matched at all (even though its
+// secret didn't verify) rather than returning empty — this preserves the
+// existing behavior where a delivery with a recognized header format but a
+// wrong signature reaches Handle's matchProvider and produces
+// ErrInvalidSignature (401), instead of looking like a totally unrecognized
+// request (400) to the caller.
+func (h *Handler) WebhookMeta(headers map[string]string, body []byte) (eventType, signature string) {
+	var fallbackEventType, fallbackSignature string
 	for _, pi := range h.providers {
-		if et, sig := pi.provider.WebhookMeta(headers); et != "" && sig != "" {
+		et, sig := pi.provider.WebhookMeta(headers)
+		if et == "" || sig == "" {
+			continue
+		}
+		if fallbackEventType == "" {
+			fallbackEventType, fallbackSignature = et, sig
+		}
+		if pi.provider.VerifyWebhook(sig, body) {
 			return et, sig
 		}
 	}
-	return "", ""
+	return fallbackEventType, fallbackSignature
 }
 
 // Handle verifies and routes a single webhook delivery. eventType and

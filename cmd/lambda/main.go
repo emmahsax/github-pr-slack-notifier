@@ -29,8 +29,8 @@ func init() {
 }
 
 func handleRequest(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-	eventType, signature := h.WebhookMeta(req.Headers)
 	body := []byte(req.Body)
+	eventType, signature := h.WebhookMeta(req.Headers, body)
 
 	if eventType == "" || signature == "" {
 		return events.LambdaFunctionURLResponse{StatusCode: 400, Body: "missing required headers"}, nil

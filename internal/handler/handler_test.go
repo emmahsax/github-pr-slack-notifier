@@ -1569,6 +1569,46 @@ func TestHandle_MultiProvider_SignatureMatchingNoInstanceStillRejects(t *testing
 	}
 }
 
+// TestWebhookMeta_PicksVerifyingProviderNotFirstHeaderMatch reproduces a
+// real-world bug found testing against a live Forgejo instance: Forgejo
+// webhook deliveries also carry X-GitHub-Event/X-Hub-Signature-256 (and
+// X-Gitea-*/X-Gogs-*) headers alongside its own X-Forgejo-* ones, for
+// drop-in compatibility with tools expecting those formats. With a GitHub
+// provider instance configured first, WebhookMeta used to return whichever
+// instance's header *names* matched first, regardless of whether that
+// instance's secret actually verified -- handing Handle a GitHub-formatted
+// signature string for what was really a Forgejo delivery, which could
+// never verify against either secret (wrong secret for GitHub's own secret;
+// an unparseable "sha256="-prefixed string for Forgejo's hex-only
+// verifier). This asserts WebhookMeta now tries each instance's own
+// (extract, verify) pair together, so it picks Forgejo's correct header
+// format even though GitHub's happens to also be present and is checked
+// first.
+func TestWebhookMeta_PicksVerifyingProviderNotFirstHeaderMatch(t *testing.T) {
+	ghPR := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
+	env := newMultiProviderTestEnv(t, ghPR, http.NewServeMux())
+
+	body := []byte(`{"action":"created"}`)
+	forgejoSig := signHex(testForgejoSecret, body)
+
+	// Mirrors a real cross-vendor Forgejo delivery: GitHub-shaped headers
+	// present but carrying a signature that was never computed with the
+	// GitHub instance's actual secret (a real delivery's "same" signature
+	// value is only ever valid in the one signing scheme it was computed
+	// for -- this is not a value that could ever verify as GitHub's own).
+	headers := map[string]string{
+		"x-github-event":      "issue_comment",
+		"x-hub-signature-256": "sha256=0000000000000000000000000000000000000000000000000000000000000000",
+		"x-forgejo-event":     "issue_comment",
+		"x-forgejo-signature": forgejoSig,
+	}
+
+	eventType, signature := env.handler.WebhookMeta(headers, body)
+	if eventType != "issue_comment" || signature != forgejoSig {
+		t.Fatalf("WebhookMeta() = (%q, %q), want (%q, %q) -- picked GitHub's header format instead of Forgejo's verifying one", eventType, signature, "issue_comment", forgejoSig)
+	}
+}
+
 // --- Multi-instance notifiers: fan-out to 2 Slack destinations, each with
 // its own independent thread ---
 
