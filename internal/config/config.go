@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/forgejo"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
 )
 
@@ -21,8 +22,13 @@ type Config struct {
 	// Empty is equivalent to "github", the only implementation today.
 	ProviderType string
 	// GitHub is the GitHub App configuration (SEC-002), used when
-	// ProviderType is "github" (or empty).
+	// ProviderType is "github" (or empty). Username/OrgAllowlist here are
+	// per-provider, not shared: a GitHub login/org list and a Forgejo one
+	// can legitimately differ.
 	GitHub github.Config
+	// Forgejo is the Forgejo instance configuration, used when
+	// ProviderType is "forgejo".
+	Forgejo forgejo.Config
 
 	// NotifierType selects which chat destination delivers notifications.
 	// Empty is equivalent to "slack", the only implementation today.
@@ -30,10 +36,6 @@ type Config struct {
 	// Slack is the notification delivery configuration (REQ-013/REQ-014).
 	Slack slack.Config
 
-	// GitHubUsername is the GitHub login whose subscriptions are evaluated (REQ-001).
-	GitHubUsername string
-	// OrgAllowlist is the set of GitHub organizations this deployment watches (REQ-009).
-	OrgAllowlist map[string]bool
 	// ThreadStoreTableName is the DynamoDB table used to group a PR's
 	// notifications into one Slack thread (REQ-015). Required when
 	// Slack.Method is bot_token; unused for incoming_webhook, which can't
@@ -52,6 +54,16 @@ func Load() (Config, error) {
 		}
 		return v
 	}
+	orgAllowlist := func(csv string) map[string]bool {
+		allowlist := map[string]bool{}
+		for _, org := range strings.Split(csv, ",") {
+			org = strings.TrimSpace(org)
+			if org != "" {
+				allowlist[org] = true
+			}
+		}
+		return allowlist
+	}
 
 	cfg := Config{}
 
@@ -62,20 +74,19 @@ func Load() (Config, error) {
 			WebhookSecret: req("GITHUB_WEBHOOK_SECRET"),
 			AppID:         req("GITHUB_APP_ID"),
 			AppPrivateKey: []byte(req("GITHUB_APP_PRIVATE_KEY")),
+			Username:      req("GITHUB_USERNAME"),
+			OrgAllowlist:  orgAllowlist(req("GITHUB_ORG_ALLOWLIST")),
+		}
+	case "forgejo":
+		cfg.Forgejo = forgejo.Config{
+			BaseURL:       req("FORGEJO_BASE_URL"),
+			Token:         req("FORGEJO_TOKEN"),
+			WebhookSecret: req("FORGEJO_WEBHOOK_SECRET"),
+			Username:      req("FORGEJO_USERNAME"),
+			OrgAllowlist:  orgAllowlist(req("FORGEJO_ORG_ALLOWLIST")),
 		}
 	default:
-		errs = append(errs, fmt.Sprintf("PROVIDER_TYPE=%q (must be %q)", cfg.ProviderType, "github"))
-	}
-
-	cfg.GitHubUsername = req("GITHUB_USERNAME")
-
-	orgs := req("GITHUB_ORG_ALLOWLIST")
-	cfg.OrgAllowlist = map[string]bool{}
-	for _, org := range strings.Split(orgs, ",") {
-		org = strings.TrimSpace(org)
-		if org != "" {
-			cfg.OrgAllowlist[org] = true
-		}
+		errs = append(errs, fmt.Sprintf("PROVIDER_TYPE=%q (must be %q or %q)", cfg.ProviderType, "github", "forgejo"))
 	}
 
 	cfg.NotifierType = os.Getenv("NOTIFIER_TYPE")

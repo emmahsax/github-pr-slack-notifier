@@ -13,9 +13,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/config"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/forgejo"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/webhook"
 )
@@ -47,6 +47,71 @@ func (f *fakeGitHubProvider) ParseEvent(eventType string, body []byte) (provider
 
 func (f *fakeGitHubProvider) Client(ctx context.Context, authRef string) (provider.Client, error) {
 	return github.NewInstallationClient("fake-token", github.WithBaseURL(f.clientBaseURL)), nil
+}
+
+const testForgejoSecret = "test-forgejo-webhook-secret"
+
+// fakeForgejoProvider mirrors fakeGitHubProvider, against the real
+// forgejo.ParseEvent/WebhookMeta functions and webhook.VerifySignatureHex.
+type fakeForgejoProvider struct {
+	clientBaseURL string
+}
+
+func (f *fakeForgejoProvider) Name() string { return "forgejo-fake" }
+
+func (f *fakeForgejoProvider) WebhookMeta(headers map[string]string) (string, string) {
+	return forgejo.WebhookMeta(headers)
+}
+
+func (f *fakeForgejoProvider) VerifyWebhook(signature string, body []byte) bool {
+	return webhook.VerifySignatureHex(testForgejoSecret, signature, body)
+}
+
+func (f *fakeForgejoProvider) ParseEvent(eventType string, body []byte) (provider.Event, error) {
+	return forgejo.ParseEvent(eventType, body)
+}
+
+func (f *fakeForgejoProvider) Client(ctx context.Context, authRef string) (provider.Client, error) {
+	return forgejo.NewClient(ctx, f.clientBaseURL, "fake-token")
+}
+
+func signHex(secret string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// newForgejoTestEnv wires a Handler against a fake Forgejo API server and a
+// fake Slack incoming webhook, mirroring newTestEnv.
+func newForgejoTestEnv(t *testing.T, ghMux *http.ServeMux) *testEnv {
+	t.Helper()
+
+	ghServer := httptest.NewServer(ghMux)
+	t.Cleanup(ghServer.Close)
+
+	env := &testEnv{}
+	slackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		env.sent = append(env.sent, body.Text)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(slackServer.Close)
+
+	notifier, err := slack.New(slack.Config{Method: slack.MethodIncomingWebhook, WebhookURL: slackServer.URL})
+	if err != nil {
+		t.Fatalf("slack.New() error = %v", err)
+	}
+
+	env.handler = &Handler{
+		notifier:     notifier,
+		provider:     &fakeForgejoProvider{clientBaseURL: ghServer.URL},
+		username:     "emmahsax",
+		orgAllowlist: map[string]bool{"acme": true},
+	}
+	return env
 }
 
 // testEnv wires a Handler against a fake GitHub API server and a fake
@@ -88,11 +153,12 @@ func newTestEnv(t *testing.T, pr provider.PullRequest, commits []provider.Commit
 		t.Fatalf("slack.New() error = %v", err)
 	}
 
-	cfg := config.Config{
-		GitHubUsername: "emmahsax",
-		OrgAllowlist:   map[string]bool{"acme": true},
+	h := &Handler{
+		notifier:     notifier,
+		provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+		username:     "emmahsax",
+		orgAllowlist: map[string]bool{"acme": true},
 	}
-	h := &Handler{cfg: cfg, notifier: notifier, provider: &fakeGitHubProvider{clientBaseURL: ghServer.URL}}
 
 	env.handler = h
 	return env
@@ -830,13 +896,11 @@ func newBotTokenTestEnv(t *testing.T, pr provider.PullRequest) (*Handler, *[]sen
 	}
 
 	h := &Handler{
-		cfg: config.Config{
-			GitHubUsername: "emmahsax",
-			OrgAllowlist:   map[string]bool{"acme": true},
-		},
-		notifier:    notifier,
-		threadStore: newFakeThreadStore(),
-		provider:    &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+		notifier:     notifier,
+		threadStore:  newFakeThreadStore(),
+		provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+		username:     "emmahsax",
+		orgAllowlist: map[string]bool{"acme": true},
 	}
 
 	return h, &sent, &updates
@@ -1241,5 +1305,133 @@ func TestPreview(t *testing.T) {
 				t.Errorf("preview() = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// --- Forgejo provider: issue_comment collapses general + inline comments
+// into one wire event, with the PR already embedded (unlike GitHub's,
+// which never embeds it) ---
+
+func TestHandle_Forgejo_IssueComment_OnPullRequest_NoFetchNeeded(t *testing.T) {
+	// No routes registered at all: the PR is embedded in the payload and
+	// its author matches h.username, so IsSubscribed's first check (author
+	// == username) short-circuits before any REST call — if the handler
+	// mistakenly re-fetched the PR or hit the subscription-check
+	// endpoints, this empty mux would 404 and fail the test.
+	env := newForgejoTestEnv(t, http.NewServeMux())
+
+	body := []byte(`{
+		"action": "created",
+		"issue": {"number": 42},
+		"pull_request": {"number": 42, "draft": false, "user": {"login": "emmahsax"}, "html_url": "https://forgejo.example.com/acme/widgets/pulls/42", "title": "Add widget support"},
+		"comment": {"body": "nice", "html_url": "https://forgejo.example.com/acme/widgets/pulls/42#issuecomment-5", "user": {"login": "reviewer1"}},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}, "html_url": "https://forgejo.example.com/acme/widgets"},
+		"sender": {"login": "reviewer1"},
+		"is_pull": true
+	}`)
+
+	if err := env.handler.Handle(context.Background(), "issue_comment", signHex(testForgejoSecret, body), body); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if len(env.sent) != 1 {
+		t.Fatalf("expected 1 notification, got %d: %v", len(env.sent), env.sent)
+	}
+	want := "*<https://forgejo.example.com/acme/widgets/pulls/42|acme/widgets#42> (@emmahsax):* Add widget support\n> *@reviewer1* <https://forgejo.example.com/acme/widgets/pulls/42#issuecomment-5|commented>: nice"
+	if env.sent[0] != want {
+		t.Errorf("notification text = %q, want %q", env.sent[0], want)
+	}
+}
+
+// --- Forgejo provider: review verdicts arrive as three distinct wire
+// events (no separate review.state field like GitHub's) ---
+
+func TestHandle_Forgejo_ReviewVerdicts(t *testing.T) {
+	tests := []struct {
+		eventType string
+		wantVerb  string
+	}{
+		{"pull_request_approved", "approved the PR"},
+		{"pull_request_rejected", "requested changes"},
+		{"pull_request_comment", "commented"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.eventType, func(t *testing.T) {
+			env := newForgejoTestEnv(t, http.NewServeMux())
+
+			body := []byte(`{
+				"action": "reviewed",
+				"number": 42,
+				"pull_request": {"number": 42, "draft": false, "user": {"login": "emmahsax"}, "html_url": "https://forgejo.example.com/acme/widgets/pulls/42", "title": "Add widget support"},
+				"repository": {"name": "widgets", "owner": {"login": "acme"}},
+				"sender": {"login": "reviewer1"},
+				"review": {"type": "` + tt.eventType + `", "content": "Looks good"}
+			}`)
+
+			if err := env.handler.Handle(context.Background(), tt.eventType, signHex(testForgejoSecret, body), body); err != nil {
+				t.Fatalf("Handle() error = %v", err)
+			}
+			if len(env.sent) != 1 {
+				t.Fatalf("expected 1 notification, got %d: %v", len(env.sent), env.sent)
+			}
+			// No review.html_url in Forgejo's payload, so the verb must
+			// stay plain text, not a link.
+			want := fmt.Sprintf("*<https://forgejo.example.com/acme/widgets/pulls/42|acme/widgets#42> (@emmahsax):* Add widget support\n> *@reviewer1* %s: Looks good", tt.wantVerb)
+			if env.sent[0] != want {
+				t.Errorf("notification text = %q, want %q", env.sent[0], want)
+			}
+		})
+	}
+}
+
+// --- Forgejo provider: "synchronized" has no commit-SHA field at all, so
+// the notification must render as plain text, not a broken commit link ---
+
+func TestHandle_Forgejo_Synchronized_NoCommitLink(t *testing.T) {
+	env := newForgejoTestEnv(t, http.NewServeMux())
+
+	body := []byte(`{
+		"action": "synchronized",
+		"number": 42,
+		"pull_request": {"number": 42, "draft": false, "user": {"login": "emmahsax"}, "html_url": "https://forgejo.example.com/acme/widgets/pulls/42", "title": "Add widget support"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}, "html_url": "https://forgejo.example.com/acme/widgets"},
+		"sender": {"login": "reviewer1"}
+	}`)
+
+	if err := env.handler.Handle(context.Background(), "pull_request", signHex(testForgejoSecret, body), body); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if len(env.sent) != 1 {
+		t.Fatalf("expected 1 notification, got %d: %v", len(env.sent), env.sent)
+	}
+	want := "*<https://forgejo.example.com/acme/widgets/pulls/42|acme/widgets#42> (@emmahsax):* Add widget support\n> *@reviewer1* pushed a commit"
+	if env.sent[0] != want {
+		t.Errorf("notification text = %q, want %q (no commit link — Forgejo provides no SHA)", env.sent[0], want)
+	}
+}
+
+// --- Forgejo provider: label changes carry no label name or direction at
+// all, so the notification is deliberately generic rather than dropped ---
+
+func TestHandle_Forgejo_LabelUpdated_GenericNotification(t *testing.T) {
+	env := newForgejoTestEnv(t, http.NewServeMux())
+
+	body := []byte(`{
+		"action": "label_updated",
+		"number": 42,
+		"pull_request": {"number": 42, "draft": false, "user": {"login": "emmahsax"}, "html_url": "https://forgejo.example.com/acme/widgets/pulls/42", "title": "Add widget support"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"sender": {"login": "reviewer1"}
+	}`)
+
+	if err := env.handler.Handle(context.Background(), "pull_request", signHex(testForgejoSecret, body), body); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if len(env.sent) != 1 {
+		t.Fatalf("expected 1 notification, got %d: %v", len(env.sent), env.sent)
+	}
+	want := "*<https://forgejo.example.com/acme/widgets/pulls/42|acme/widgets#42> (@emmahsax):* Add widget support\n> *@reviewer1* updated the PR's labels"
+	if env.sent[0] != want {
+		t.Errorf("notification text = %q, want %q", env.sent[0], want)
 	}
 }
