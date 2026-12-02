@@ -17,6 +17,7 @@ import (
 	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/forgejo"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/threadstore"
 )
@@ -28,17 +29,30 @@ import (
 var ErrInvalidSignature = errors.New("handler: invalid webhook signature")
 
 type Handler struct {
-	cfg         config.Config
-	provider    provider.Provider
-	notifier    notifier.Notifier
-	threadStore threadstore.Store // nil when threading isn't configured (incoming webhook delivery)
+	provider provider.Provider
+	notifier notifier.Notifier
+	// username/orgAllowlist are resolved once in New(), from whichever
+	// provider's config is active (REQ-001/REQ-009) — a GitHub login/org
+	// list and a Forgejo one can legitimately differ, so these aren't
+	// shared top-level config.
+	username     string
+	orgAllowlist map[string]bool
+	threadStore  threadstore.Store // nil when threading isn't configured (incoming webhook delivery)
 }
 
 func New(cfg config.Config) (*Handler, error) {
 	var p provider.Provider
+	var username string
+	var orgAllowlist map[string]bool
 	switch cfg.ProviderType {
 	case "github", "":
 		p = github.New(cfg.GitHub)
+		username = cfg.GitHub.Username
+		orgAllowlist = cfg.GitHub.OrgAllowlist
+	case "forgejo":
+		p = forgejo.New(cfg.Forgejo)
+		username = cfg.Forgejo.Username
+		orgAllowlist = cfg.Forgejo.OrgAllowlist
 	default:
 		return nil, fmt.Errorf("handler: unknown provider type %q", cfg.ProviderType)
 	}
@@ -67,7 +81,7 @@ func New(cfg config.Config) (*Handler, error) {
 		store = threadstore.NewDynamoDBStore(dynamodb.NewFromConfig(awsCfg), cfg.ThreadStoreTableName)
 	}
 
-	return &Handler{cfg: cfg, provider: p, notifier: n, threadStore: store}, nil
+	return &Handler{provider: p, notifier: n, username: username, orgAllowlist: orgAllowlist, threadStore: store}, nil
 }
 
 // WebhookMeta extracts the event-type and signature values from the raw
@@ -110,7 +124,7 @@ func (h *Handler) Handle(ctx context.Context, eventType, signature string, body 
 }
 
 func (h *Handler) orgAllowed(login string) bool {
-	return h.cfg.OrgAllowlist[login]
+	return h.orgAllowlist[login]
 }
 
 func (h *Handler) handleIssueComment(ctx context.Context, evt provider.Event) error {
@@ -126,15 +140,21 @@ func (h *Handler) handleIssueComment(ctx context.Context, evt provider.Event) er
 		return err
 	}
 
-	pr, err := client.PullRequest(ctx, evt.RepoOwner, evt.RepoName, evt.PRNumber)
-	if err != nil {
-		return err
+	// Forgejo's issue_comment delivery already embeds the full PR object
+	// (unlike GitHub's, which never does) — only fetch when the event
+	// didn't already carry one.
+	pr := evt.PR
+	if pr == nil {
+		pr, err = client.PullRequest(ctx, evt.RepoOwner, evt.RepoName, evt.PRNumber)
+		if err != nil {
+			return err
+		}
 	}
 	if pr.Draft { // REQ-005
 		return nil
 	}
 
-	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, pr, h.cfg.GitHubUsername)
+	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, pr, h.username)
 	if err != nil {
 		return err
 	}
@@ -165,7 +185,7 @@ func (h *Handler) handlePullRequestReviewComment(ctx context.Context, evt provid
 		return err
 	}
 
-	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, evt.PR, h.cfg.GitHubUsername)
+	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, evt.PR, h.username)
 	if err != nil {
 		return err
 	}
@@ -218,7 +238,7 @@ func (h *Handler) handlePullRequestReview(ctx context.Context, evt provider.Even
 		return err
 	}
 
-	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, evt.PR, h.cfg.GitHubUsername)
+	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, evt.PR, h.username)
 	if err != nil {
 		return err
 	}
@@ -264,6 +284,13 @@ func (h *Handler) handlePullRequest(ctx context.Context, evt provider.Event) err
 			return nil
 		}
 		verb = fmt.Sprintf("removed the %q label", evt.LabelName)
+	case evt.Action == "label_updated" || evt.Action == "label_cleared":
+		// Forgejo's label-change events (unlike GitHub's "labeled"/
+		// "unlabeled") carry no label name or add/remove direction at
+		// all — notify generically rather than silently dropping real
+		// activity. No draft check: without a label name there's no way
+		// to tell whether this would itself have been draft-suppressed.
+		verb = "updated the PR's labels"
 	case evt.Action == "synchronize":
 		if evt.PR.Draft { // REQ-005
 			return nil
@@ -271,7 +298,13 @@ func (h *Handler) handlePullRequest(ctx context.Context, evt provider.Event) err
 		// REQ-022 (extended): a self-pushed commit still notifies — see
 		// handleIssueComment.
 		verb = "pushed a commit"
-		url = evt.RepoHTMLURL + "/commit/" + evt.HeadCommitSHA
+		// HeadCommitSHA is empty for providers that don't surface one on
+		// this action (e.g. Forgejo's "synchronized" webhook payload) —
+		// building the URL unconditionally would produce a broken
+		// ".../commit/" link instead of falling back to plain text.
+		if evt.HeadCommitSHA != "" {
+			url = evt.RepoHTMLURL + "/commit/" + evt.HeadCommitSHA
+		}
 	default:
 		return nil // e.g. "opened", "closed" without merge, "ready_for_review" — not triggers (REQ-007)
 	}
@@ -281,7 +314,7 @@ func (h *Handler) handlePullRequest(ctx context.Context, evt provider.Event) err
 		return err
 	}
 
-	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, evt.PR, h.cfg.GitHubUsername)
+	subscribed, err := provider.IsSubscribed(ctx, client, evt.RepoOwner, evt.RepoName, evt.PR, h.username)
 	if err != nil {
 		return err
 	}
