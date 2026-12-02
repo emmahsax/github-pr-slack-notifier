@@ -9,10 +9,29 @@
 # resource attribute — restrict state storage access accordingly.
 
 locals {
-  # function_name defaults to include github_username so multiple people's
+  # active_username is whichever provider's username is actually in play —
+  # a GitHub login and a Forgejo one can legitimately differ. Wrapped in
+  # nonsensitive() because github.username/forgejo.username live inside
+  # object variables marked sensitive as a whole (variables.tf) — without
+  # this, deriving the non-sensitive outputs below (function_name,
+  # Description/Owner tags) from a sensitive value would be a hard
+  # Terraform error, not just a plan-output redaction (same pattern
+  # outputs.tf already uses for var.slack.delivery_method).
+  #
+  # Known minor cosmetic limitation, deliberately not solved with a third
+  # variable: Description's "code at github.com/..." phrase describes
+  # whose GitHub fork *this module's own source* lives under, which is a
+  # different identity than "whose activity this deployment watches" once
+  # provider_type is "forgejo" — for a Forgejo deployment where that
+  # Forgejo username differs from the deployer's GitHub username, this tag
+  # prose will look mismatched. Harmless (descriptive tag text, not a real
+  # link anything depends on).
+  active_username = var.provider_type == "forgejo" ? nonsensitive(var.forgejo.username) : nonsensitive(var.github.username)
+
+  # function_name defaults to include active_username so multiple people's
   # instances of this module can coexist in one AWS account without a name
   # collision — override var.function_name directly if you don't want that.
-  function_name = coalesce(var.function_name, "github-pr-slack-notifier-${var.github_username}")
+  function_name = coalesce(var.function_name, "github-pr-slack-notifier-${local.active_username}")
 
   # Sensible defaults so a shared/employer account deployment is
   # self-describing out of the box (GUD-004) without hand-writing ownership
@@ -28,9 +47,9 @@ locals {
     # "--" instead of ", " deliberately: AWS tag values only allow
     # letters/numbers/spaces plus . : / = + - @ (IAM's error on an invalid
     # tag value spells out the exact regex) — no commas.
-    Description = "GitHub PR-notification Lambda for ${var.github_username} -- safe to destroy on offboarding -- code at github.com/${var.github_username}/github-pr-slack-notifier"
+    Description = "GitHub PR-notification Lambda for ${local.active_username} -- safe to destroy on offboarding -- code at github.com/${local.active_username}/github-pr-slack-notifier"
     ManagedBy   = "IAC"
-    Owner       = var.github_username
+    Owner       = local.active_username
     Region      = "us-east-2"
   }
   tags = merge(local.default_tags, var.tags)
@@ -46,7 +65,7 @@ locals {
 
   # Every AWS resource name below has an explicit override variable
   # (default null) that falls back to a sensible name derived from
-  # local.function_name when unset. IAM names include github_username via
+  # local.function_name when unset. IAM names include active_username via
   # local.function_name's own default, same reasoning as above.
   lambda_function_name     = coalesce(var.lambda_function_name, local.function_name)
   iam_role_name            = coalesce(var.iam_role_name, "${local.pascal_function_name}Role")

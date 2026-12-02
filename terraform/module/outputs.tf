@@ -4,7 +4,7 @@ output "function_name" {
 }
 
 output "function_url" {
-  description = "Public HTTPS endpoint (auth type NONE — security is enforced inside the Lambda via webhook signature verification, per SEC-002, since GitHub can't do AWS SigV4). Configure this as the GitHub App's webhook URL."
+  description = "Public HTTPS endpoint (auth type NONE — security is enforced inside the Lambda via webhook signature verification, per SEC-002, since neither GitHub nor Forgejo can do AWS SigV4). Configure this as the webhook URL on whichever provider is configured (the GitHub App's webhook URL, or the Forgejo repo/org webhook settings)."
   value       = aws_lambda_function_url.this.function_url
 }
 

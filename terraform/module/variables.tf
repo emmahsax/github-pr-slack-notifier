@@ -1,27 +1,44 @@
 variable "function_name" {
   default     = null
-  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"github-pr-slack-notifier-<github_username>\" so multiple people's instances can coexist in one AWS account without a name collision."
+  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"github-pr-slack-notifier-<username>\", where <username> is whichever provider's username is active (github.username or forgejo.username, selected by provider_type) — so multiple people's instances can coexist in one AWS account without a name collision."
   type        = string
+}
+
+variable "provider_type" {
+  default     = "github"
+  description = "Selects which git-hosting platform this deployment watches: \"github\" or \"forgejo\". Determines which of the github/forgejo objects below is actually read — the other can be left at its all-empty default."
+  type        = string
+
+  validation {
+    condition     = contains(["github", "forgejo"], var.provider_type)
+    error_message = "provider_type must be \"github\" or \"forgejo\"."
+  }
 }
 
 variable "github" {
-  description = "The GitHub App's credentials, grouped into one object since app_id/app_private_key/webhook_secret are each referenced in exactly one place (lambda.tf's environment block) and nowhere else — a tight, single-purpose bundle. github_username/github_org_allowlist stay as their own top-level variables instead, since github_username is also load-bearing in locals.tf (function-name default, Description/Owner tags) and github_org_allowlist is deployment-scope config, not an App credential. Marked sensitive as a whole because app_private_key/webhook_secret are real secrets — Terraform can't mark sensitivity per-attribute within one object variable, so this also hides app_id (not actually sensitive) from plan output, an accepted tradeoff. `app_id` is the GitHub App's numeric ID. `app_private_key` is its PEM-encoded RSA private key. `webhook_secret` verifies inbound webhook signatures (SEC-002)."
+  description = "The GitHub App's credentials plus the scope of whose activity this deployment watches, grouped into one object since every field here is only ever referenced in lambda.tf's environment block. Marked sensitive as a whole because app_private_key/webhook_secret are real secrets — Terraform can't mark sensitivity per-attribute within one object variable, so this also hides app_id/username/org_allowlist (not actually sensitive) from plan output; locals.tf uses nonsensitive() on username specifically, since it's also load-bearing in non-sensitive outputs (function-name default, Description/Owner tags) and would otherwise make those a hard Terraform error, not just a plan-output redaction. `app_id` is the GitHub App's numeric ID. `app_private_key` is its PEM-encoded RSA private key. `webhook_secret` verifies inbound webhook signatures (SEC-002). `username` is the GitHub login whose subscriptions are evaluated (REQ-001). `org_allowlist` is the set of GitHub organizations this deployment watches (REQ-009) — the GitHub App must also be installed on each of these orgs for events to arrive at all. Only meaningful when provider_type is \"github\" (the default)."
   sensitive   = true
   type = object({
-    app_id          = string
-    app_private_key = string
-    webhook_secret  = string
+    app_id          = optional(string, "")
+    app_private_key = optional(string, "")
+    webhook_secret  = optional(string, "")
+    username        = optional(string, "")
+    org_allowlist   = optional(list(string), [])
   })
+  default = {}
 }
 
-variable "github_org_allowlist" {
-  description = "GitHub organizations this deployment watches (REQ-009). The GitHub App must also be installed on each of these orgs for events to arrive at all."
-  type        = list(string)
-}
-
-variable "github_username" {
-  description = "GitHub login whose subscriptions are evaluated (REQ-001)."
-  type        = string
+variable "forgejo" {
+  description = "A self-hosted Forgejo instance's credentials plus the scope of whose activity this deployment watches, mirroring the github object's shape and the same sensitivity/nonsensitive() reasoning. `base_url` is the instance's API base (e.g. \"https://forgejo.example.com\"). `token` is a personal access token. `webhook_secret` verifies inbound webhook signatures (X-Forgejo-Signature uses a different HMAC format than GitHub's — see internal/webhook.VerifySignatureHex). `username` is the Forgejo login whose subscriptions are evaluated (REQ-001). `org_allowlist` is the set of Forgejo organizations/owners this deployment watches (REQ-009). Only meaningful when provider_type is \"forgejo\"; leave at the all-empty default for a GitHub deployment."
+  sensitive   = true
+  type = object({
+    base_url       = optional(string, "")
+    token          = optional(string, "")
+    webhook_secret = optional(string, "")
+    username       = optional(string, "")
+    org_allowlist  = optional(list(string), [])
+  })
+  default = {}
 }
 
 variable "iam_role_name" {

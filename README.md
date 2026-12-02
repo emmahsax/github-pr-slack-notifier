@@ -96,14 +96,18 @@ module "pr_slack_notifier" {
   # bumping versions; nothing enforces the two staying in sync.
   source = "git::https://github.com/emmahsax/github-pr-slack-notifier.git//terraform/module?ref=v0.0.6"
 
+  # provider_type defaults to "github" — omit it entirely for a GitHub
+  # deployment. Set provider_type = "forgejo" and a forgejo = {...} block
+  # (mirroring github's shape: base_url/token/webhook_secret/username/
+  # org_allowlist) instead, for a self-hosted Forgejo instance — see the
+  # design doc's Configuration Contract for the full shape.
   github = {
     app_id          = "123456"
     app_private_key = data.aws_ssm_parameter.github_app_private_key.value
     webhook_secret  = data.aws_ssm_parameter.github_webhook_secret.value
+    org_allowlist   = ["my-org"]
+    username        = "emmahsax"
   }
-
-  github_org_allowlist = ["my-org"]
-  github_username      = "emmahsax"
 
   # Optional — see "Providing the Lambda's code" below. Omit lambda_source
   # entirely if you don't have a local build and don't want the module
@@ -148,9 +152,9 @@ When either `lambda_source.zip_path` or `lambda_source.github_release_version` i
 - Expect a `Warning: Response body is not recognized as UTF-8` on every `plan`/`apply` where `lambda_source.github_release_version` is set — this is harmless, not a sign anything's wrong. The `hashicorp/http` provider always populates its plain-string `response_body` attribute internally and warns when it isn't valid UTF-8, regardless of which attribute your config actually reads; a zip file's binary bytes essentially never are. This module only ever reads `response_body_base64` (binary-safe), so the warning doesn't reflect any actual problem with the downloaded content.
 - When either mirroring `local_file` resource is created or updated, its `content_base64` diff shows as `(sensitive value)` rather than printing the zip's full base64 content inline — the module wraps it in `sensitive()` since `hashicorp/local` doesn't mark that attribute sensitive itself, and a multi-MB base64 blob inline is large enough that some CI/runner log viewers (e.g. Spacelift) fail to render the plan at all.
 
-The module auto-generates `Description`/`ManagedBy`/`Owner`/`Region` tags (defaulting to an auto-generated sentence, `"IAC"`, `github_username`, and `"us-east-2"` respectively), so a shared/employer account deployment is self-describing without hand-writing ownership prose. That's the whole point of deploying via a visible thin consumer block instead of running this somewhere only you can see: a teammate should be able to find and destroy it without your involvement. Override any of these by setting the same key in the single `tags` variable, e.g. `tags = { Owner = "someone-else", Environment = "Personal" }`. Every taggable resource also gets `Name` and `ResourceType` tags — these two are always accurate to the actual resource and can never be overridden via `tags`, unlike everything else.
+The module auto-generates `Description`/`ManagedBy`/`Owner`/`Region` tags (defaulting to an auto-generated sentence, `"IAC"`, the active provider's username (`github.username` or `forgejo.username`, per `provider_type`), and `"us-east-2"` respectively), so a shared/employer account deployment is self-describing without hand-writing ownership prose. That's the whole point of deploying via a visible thin consumer block instead of running this somewhere only you can see: a teammate should be able to find and destroy it without your involvement. Override any of these by setting the same key in the single `tags` variable, e.g. `tags = { Owner = "someone-else", Environment = "Personal" }`. Every taggable resource also gets `Name` and `ResourceType` tags — these two are always accurate to the actual resource and can never be overridden via `tags`, unlike everything else.
 
-`function_name` defaults to `"github-pr-slack-notifier-<github_username>"` so multiple people's instances can coexist in one AWS account without colliding. Every other AWS resource name (Lambda function, IAM role, IAM policy, DynamoDB table) has its own override variable (`lambda_function_name`, `iam_role_name`, `thread_store_policy_name`, `thread_store_table_name`) that defaults to a name derived from `function_name` — dash-case for Lambda/DynamoDB, PascalCase for IAM — so the username flows through into the IAM names too by default. Pass any of them explicitly if you want something other than the default.
+`function_name` defaults to `"github-pr-slack-notifier-<username>"` (the active provider's username) so multiple people's instances can coexist in one AWS account without colliding. Every other AWS resource name (Lambda function, IAM role, IAM policy, DynamoDB table) has its own override variable (`lambda_function_name`, `iam_role_name`, `thread_store_policy_name`, `thread_store_table_name`) that defaults to a name derived from `function_name` — dash-case for Lambda/DynamoDB, PascalCase for IAM — so the username flows through into the IAM names too by default. Pass any of them explicitly if you want something other than the default.
 
 After `terraform apply`, take the `function_url` output and set it as the GitHub App's webhook URL.
 

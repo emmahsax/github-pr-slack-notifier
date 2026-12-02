@@ -47,9 +47,9 @@ module "pr_slack_notifier" {
     app_id          = var.github_app_id
     app_private_key = data.aws_ssm_parameter.github_app_private_key.value
     webhook_secret  = data.aws_ssm_parameter.github_webhook_secret.value
+    org_allowlist   = var.github_org_allowlist
+    username        = var.github_username
   }
-  github_org_allowlist = var.github_org_allowlist
-  github_username      = var.github_username
 
   slack = {
     credential      = data.aws_ssm_parameter.slack_credential.value
