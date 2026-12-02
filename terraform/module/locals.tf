@@ -11,21 +11,22 @@
 
 locals {
   # active_username is the first configured git_providers entry's username
-  # — an arbitrary but documented convention for multi-provider deployments,
-  # driving function_name's default and the Description/Owner tags below.
-  # Wrapped in nonsensitive() because git_providers is marked sensitive as
-  # a whole (variables.tf) — without this, deriving these non-sensitive
-  # outputs from a value inside a sensitive object would be a hard
-  # Terraform error, not just a plan-output redaction (same pattern
-  # outputs.tf already uses for var.notifiers' delivery_method).
-  #
-  # Known minor cosmetic limitation, deliberately not solved with a
-  # separate variable: the Description tag's "code at github.com/..."
-  # phrase describes whose GitHub fork *this module's own source* lives
-  # under, which may not match active_username if git_providers[0] happens
-  # to be a Forgejo entry. Harmless (descriptive tag text, not a real link
-  # anything depends on).
+  # — the default identity for local.owner when var.owner is unset (the
+  # common single-deployer case). Wrapped in nonsensitive() because
+  # git_providers is marked sensitive as a whole (variables.tf) — without
+  # this, deriving this non-sensitive value from something inside a
+  # sensitive object would be a hard Terraform error, not just a
+  # plan-output redaction (same pattern outputs.tf already uses for
+  # var.notifiers' delivery_method).
   active_username = nonsensitive(var.git_providers[0].username)
+
+  # owner identifies who owns/deployed this instance, for the
+  # auto-generated Description/Owner tags (GUD-004). Defaults to
+  # active_username when var.owner is unset — a known minor cosmetic
+  # limitation if git_providers[0] happens to be a Forgejo entry whose
+  # username isn't a meaningful "owner" identity; override var.owner
+  # directly in that case.
+  owner = var.owner != "" ? var.owner : local.active_username
 
   # needs_thread_store is true when any configured notifier instance uses
   # bot_token delivery (the only method that can thread, REQ-015/REQ-017)
@@ -35,10 +36,18 @@ locals {
   # whole).
   needs_thread_store = anytrue([for n in nonsensitive(var.notifiers) : n.delivery_method == "bot_token"])
 
-  # function_name defaults to include active_username so multiple people's
-  # instances of this module can coexist in one AWS account without a name
-  # collision — override var.function_name directly if you don't want that.
-  function_name = coalesce(var.function_name, "pr-notifier-${local.active_username}")
+  # name_suffix appends var.resource_name_suffix (dash-prefixed) to every
+  # resource's default name when set, or nothing when it's the default "".
+  # Deliberately opt-in rather than automatically derived from a
+  # git_providers entry's username like local.owner is — a username isn't
+  # necessarily a sensible thing to bake into actual AWS resource names.
+  name_suffix = var.resource_name_suffix != "" ? "-${var.resource_name_suffix}" : ""
+
+  # resource_name defaults to include name_suffix so multiple instances of
+  # this module can coexist in one AWS account without a name collision —
+  # override var.resource_name directly if you don't want that, or set
+  # var.resource_name_suffix to just change the suffix.
+  resource_name = coalesce(var.resource_name, "pr-notifier${local.name_suffix}")
 
   # Sensible defaults so a shared/employer account deployment is
   # self-describing out of the box (GUD-004) without hand-writing ownership
@@ -54,30 +63,30 @@ locals {
     # "--" instead of ", " deliberately: AWS tag values only allow
     # letters/numbers/spaces plus . : / = + - @ (IAM's error on an invalid
     # tag value spells out the exact regex) — no commas.
-    Description = "GitHub PR-notification Lambda for ${local.active_username} -- safe to destroy on offboarding -- code at github.com/${local.active_username}/pr-notifier"
+    Description = "PR-notification Lambda for ${local.owner} -- safe to destroy on offboarding"
     ManagedBy   = "IAC"
-    Owner       = local.active_username
+    Owner       = local.owner
     Region      = "us-east-2"
   }
   tags = merge(local.default_tags, var.tags)
 
   # IAM resource names are PascalCase (e.g. "TerrateamRole", "CustomEC2Policy")
   # while everything else (Lambda, DynamoDB, general resource Name tags) is
-  # dash-case. local.function_name is the one dash-case logical name every resource
+  # dash-case. local.resource_name is the one dash-case logical name every resource
   # name defaults from, so this converts it to PascalCase for the IAM-only
   # defaults below rather than asking consumers to type a second name just
   # to get the default right — var.iam_role_name/var.thread_store_policy_name
   # still let a consumer override it directly if they want something else.
-  pascal_function_name = join("", [for part in split("-", local.function_name) : title(part)])
+  pascal_resource_name = join("", [for part in split("-", local.resource_name) : title(part)])
 
   # Every AWS resource name below has an explicit override variable
   # (default null) that falls back to a sensible name derived from
-  # local.function_name when unset. IAM names include active_username via
-  # local.function_name's own default, same reasoning as above.
-  lambda_function_name     = coalesce(var.lambda_function_name, local.function_name)
-  iam_role_name            = coalesce(var.iam_role_name, "${local.pascal_function_name}Role")
-  thread_store_policy_name = coalesce(var.thread_store_policy_name, "${local.pascal_function_name}ThreadStorePolicy")
-  thread_store_table_name  = coalesce(var.thread_store_table_name, "${local.function_name}-threads")
+  # local.resource_name when unset. IAM names include name_suffix via
+  # local.resource_name's own default, same reasoning as above.
+  lambda_function_name     = coalesce(var.lambda_function_name, local.resource_name)
+  iam_role_name            = coalesce(var.iam_role_name, "${local.pascal_resource_name}Role")
+  thread_store_policy_name = coalesce(var.thread_store_policy_name, "${local.pascal_resource_name}ThreadStorePolicy")
+  thread_store_table_name  = coalesce(var.thread_store_table_name, "${local.resource_name}-threads")
 
   # dist/lambda.zip is gitignored and only ever exists on whoever's machine
   # last ran `task build` — it will NOT be present for most people who plan
