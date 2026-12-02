@@ -194,6 +194,36 @@ func (n *Notifier) Update(ctx context.Context, ts, text string) error {
 	return nil
 }
 
+// FormatHeader formats the "owner/repo#number (@author):" portion in bold
+// via Slack mrkdwn's single-asterisk syntax (wrapping the link markup
+// itself still renders as a clickable bold link) — the title after it
+// stays unstyled. Shared by both the thread-root header (REQ-015) and the
+// first line of a flat message (REQ-017), so this one implementation
+// covers both.
+func (n *Notifier) FormatHeader(htmlURL, owner, repo string, number int, authorLogin, title string) string {
+	return fmt.Sprintf("*<%s|%s/%s#%d> (@%s):* %s", htmlURL, owner, repo, number, authorLogin, title)
+}
+
+// FormatAction renders "*@sender* verb[: detail]" — only "@sender" is
+// bold; the verb and detail are always plain text. When url is non-empty,
+// verb is rendered as a Slack mrkdwn link to it.
+func (n *Notifier) FormatAction(senderLogin, verb, url, detail string) string {
+	action := verb
+	if url != "" {
+		action = fmt.Sprintf("<%s|%s>", url, verb)
+	}
+	if detail != "" {
+		return fmt.Sprintf("*@%s* %s: %s", senderLogin, action, detail)
+	}
+	return fmt.Sprintf("*@%s* %s", senderLogin, action)
+}
+
+// FormatFlatMessage sets the action off from the header as a Slack
+// blockquote line underneath it, for a single flat (non-threaded) message.
+func (n *Notifier) FormatFlatMessage(header, actionLine string) string {
+	return header + "\n> " + actionLine
+}
+
 func (n *Notifier) sendViaWebhook(ctx context.Context, text string) error {
 	payload, err := json.Marshal(map[string]string{"text": text})
 	if err != nil {
