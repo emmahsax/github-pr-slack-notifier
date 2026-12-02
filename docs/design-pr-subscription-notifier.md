@@ -4,7 +4,7 @@ date_created: 2026-08-31
 last_updated: 2026-12-01
 owner: emmahsax (personal project)
 authored_by: Claude Code (Anthropic AI coding agent), directed interactively by the owner
-tags: [design, architecture, infrastructure, github, slack, lambda]
+tags: [design, architecture, infrastructure, github, forgejo, slack, lambda]
 ---
 
 > **Note:** This specification was drafted by an AI coding agent (Claude Code) working interactively with the repository owner throughout the design and implementation process, not hand-written from scratch by a human. Treat it accordingly — verify anything load-bearing against the actual code rather than assuming the doc is authoritative on its own.
@@ -91,10 +91,10 @@ This document specifies the requirements, subscription/notification semantics, a
 - **GUD-003**: Any deployment into an employer-owned AWS account MUST be done via a "thin consumer block" in that employer's Terraform repository, referencing the personal repo's module by git source and a pinned version tag. The employer repo's copy does not require duplicating module logic.
 - **GUD-004**: The thin consumer block deployed into a shared employer account MUST carry a tag or description clearly identifying it as the user's personal tool, stating it is safe to destroy on the user's offboarding, and linking to the personal repo (e.g., `Description = "Personal PR-notification Lambda for <user> -- safe to destroy on offboarding, code at github.com/<user>/<repo>"`). The module also tags every taggable resource with `Description`, `ManagedBy`, `Name`, `Owner`, `Region`, and `ResourceType` — `Name`/`ResourceType` are always derived from the actual resource and can never be overridden; `Description`/`ManagedBy`/`Owner`/`Region` all default automatically but can be overridden, all through the single `tags` variable (GUD-007).
 - **GUD-005**: The module MUST accept secret material (`github.app_private_key`, `github.webhook_secret`, `slack.credential`) as direct sensitive input variables, not as references to a specific secrets backend (e.g. not as SSM parameter names). This keeps the module portable across whatever secrets-management convention a given consumer already uses — resolving a name/path to an actual value (via an SSM `data` source, a secrets-manager-backed variable, or otherwise) is the consumer's responsibility.
-- **GUD-006**: Every AWS resource name (`function_name`, and per-resource overrides `lambda_function_name`/`iam_role_name`/`thread_store_policy_name`/`thread_store_table_name`) MUST default to a value that includes `github_username`, so multiple people's instances of this module can coexist in the same AWS account without a name collision — while still being individually overridable. IAM resource names default to PascalCase, everything else to dash-case.
+- **GUD-006**: Every AWS resource name (`function_name`, and per-resource overrides `lambda_function_name`/`iam_role_name`/`thread_store_policy_name`/`thread_store_table_name`) MUST default to a value that includes the first `git_providers` entry's username (see GUD-009), so multiple people's instances of this module can coexist in the same AWS account without a name collision — while still being individually overridable. IAM resource names default to PascalCase, everything else to dash-case.
 - **GUD-007**: All tag customization MUST go through a single `tags` input variable (a map). The module computes sensible defaults for `Description`/`ManagedBy`/`Owner`/`Region` internally and merges them with whatever the consumer supplies in `tags`, so a consumer overrides a default by setting the same key (e.g. `tags = { Owner = "someone-else" }`). Every value in `tags` MUST be validated at plan time against the AWS tag-value character set (letters, numbers, spaces, and `. : / = + - @`), since AWS tag values reject other punctuation such as commas.
 - **GUD-008**: The module MUST resolve which Lambda code to deploy via exactly three priority tiers, evaluated in this order: (1) `lambda_source.zip_path` (a local file path, default `"../../dist/lambda.zip"`) resolves to an existing local file — always wins, since it's an explicit "I have a build I'm actively testing" signal; (2) `zip_path` does not resolve to an existing file, and `lambda_source.github_release_version` (a git tag string, default `null`) is non-null — the module downloads that tag's `lambda.zip` GitHub Release asset from `lambda_source.github_release_repo` (an `"owner/repo"` string, defaulting to this repo's own canonical location but overridable — GUD-001/PAT-001 already establish that forks are an expected, supported way to run this codebase, so this must not be hardcoded to one specific repo) and deploys it; (3) `zip_path` does not resolve AND `github_release_version` is `null` — fall back to whatever `source_code_hash` is already deployed (via a data source lookup), making `plan`/`apply` a silent no-op. `github_release_repo`, `github_release_version`, and `zip_path` are grouped into one `lambda_source` object variable (GUD-009) — `github_release_repo` has no effect without `github_release_version` being set, and `zip_path`/`github_release_version` are compared against each other on every apply to decide which tier is active. Tiers (1) and (2) MUST mirror their winning bytes to one fixed, machine-independent local path (rather than `aws_lambda_function` referencing `zip_path` or a per-version release path directly) — the AWS provider only re-reads and re-uploads code when `filename` or `source_code_hash` differs from state, so a stable, tier-independent `filename` value is what makes tier (3) an actual no-op requiring no file to exist. `lifecycle.ignore_changes` on `filename` is not a viable substitute for this: it would freeze `filename` to whatever value is currently recorded in state, permanently, regardless of which tier is active — blocking every real deploy (including tiers (1) and (2)) once that frozen value stops being a readable file, since the AWS provider still tries to re-read `filename` for any update to the resource, for any reason at all. Note tier (3)'s condition is not "neither field is set" — `zip_path` always holds some value (its own default or an override) whether or not a file actually exists there; it's the file's non-existence, not the field's absence, that matters. `github_release_version` MUST NOT attempt to auto-detect itself from the module call's own `source = "...?ref=<tag>"` — Terraform has no mechanism for a module to introspect its own source/ref meta-arguments. Keeping the two in sync is the consumer's responsibility, and it MUST be done as two independent literal values, not a single shared value — `source`'s ref is a true compile-time-only string (Terraform resolves a module's source address during `terraform init`, before any locals or variables are evaluated), so unlike every other input this module accepts, it cannot be interpolated from a `local` at all. A consumer who tries `source = "...?ref=${local.version}"` gets a hard "Variables not allowed" error.
-- **GUD-009**: Related Terraform input variables MUST be grouped into a single object variable when they are only ever meaningful/used together. `lambda_source` bundles `github_release_repo`/`github_release_version`/`zip_path` (GUD-008) since all three feed the same three-tier precedence decision. `github` bundles `app_id`/`app_private_key`/`webhook_secret` — each referenced in exactly one place (`lambda.tf`'s environment block) and nowhere else, a tight single-purpose credential bundle. `slack` bundles `credential`/`delivery_method`/`target` — `target`'s relevance depends on `delivery_method`'s value (required for `"bot_token"`, unused for `"incoming_webhook"`), the same `optional()`-in-object pattern `lambda_source.github_release_repo`/`zip_path` use. `github_username`/`github_org_allowlist` deliberately stay as separate top-level variables rather than joining `github` — `github_username` is load-bearing in `locals.tf` for the function-name default and two auto-generated tags (`Description`, `Owner`), a module-wide identity value rather than an App credential, and `github_org_allowlist` is deployment-scope config, conceptually separate from App credentials. Both `github` and `slack` MUST be declared `sensitive = true` as a whole, since `app_private_key`/`webhook_secret`/`credential` are real secrets and Terraform cannot mark sensitivity per-attribute within a single object-typed variable — this also hides the non-sensitive sibling attributes (`app_id`, `delivery_method`, `target`) from plan output, an accepted tradeoff in favor of never risking a secret leaking into plan/apply output. `lambda_source` has no such tradeoff to make, since none of its fields are sensitive.
+- **GUD-009**: Related Terraform input variables MUST be grouped into a single object variable when they are only ever meaningful/used together. `lambda_source` bundles `github_release_repo`/`github_release_version`/`zip_path` (GUD-008) since all three feed the same three-tier precedence decision. `git_providers`/`notifiers` bundle per-instance credential and identity fields (`app_id`/`app_private_key`/`base_url`/`webhook_secret`/`username`/`org_allowlist`/`token` per provider entry; `delivery_method`/`bot_token`/`target`/`webhook_url` per notifier entry) into one wide object type per list, discriminated by `type` — each list entry is a tight, self-contained bundle for one instance, and a list (rather than a single object) is how the module expresses "zero or more simultaneous instances" (Section 4's multi-instance support) within Terraform's constraint of one uniform object schema per list. `username`/`org_allowlist` live inside `git_providers` rather than as separate top-level variables specifically so each provider instance's username/org-list is independently settable — a GitHub login/org-list and a Forgejo one can legitimately differ. The first entry's `username` is unwrapped via `nonsensitive()` in `locals.tf` since it's also load-bearing in two non-sensitive auto-generated tags (`Description`, `Owner`) and the `function_name` default (GUD-006) — without that unwrap, deriving those non-sensitive values from something inside a `sensitive = true` object would be a hard Terraform error, not just a plan-output redaction. Both `git_providers` and `notifiers` MUST be declared `sensitive = true` as a whole, since `app_private_key`/`webhook_secret`/`token`/`bot_token`/`webhook_url` are real secrets and Terraform cannot mark sensitivity per-attribute within a single object-typed variable — this also hides non-sensitive sibling attributes (`name`, `type`, `username`, `org_allowlist`, `app_id`, `delivery_method`, `target`) from plan output by default, an accepted tradeoff in favor of never risking a secret leaking into plan/apply output (aside from the one `nonsensitive()` carve-out above). `lambda_source` has no such tradeoff to make, since none of its fields are sensitive.
 - **PAT-001**: Duplicating or copying Terraform configuration between repositories (rather than referencing a single versioned module) is explicitly disallowed — it causes drift and violates the single-canonical-source convention a mature Terraform repo should already have.
 - **CON-005**: Deployment into an employer's Terraform repository MUST follow that repository's existing safety process in full (e.g., mandated review tooling, atomic single-state PRs, human-run-only `apply`/`destroy`) — the specific process is whatever that repository already requires; this spec doesn't prescribe one.
 
@@ -165,43 +165,44 @@ No requirements changed by this subsection either — REQ-001/REQ-005/etc.'s rul
 - **Two independently-selected loading schemes**, for providers and notifiers separately: the legacy single-instance env vars (`PROVIDER_TYPE` + flat `GITHUB_*`/`FORGEJO_*`; `NOTIFIER_TYPE` + flat `SLACK_*`) are unchanged and remain fully valid — no currently-deployed single-instance Lambda needs any change. Setting `PROVIDER_COUNT`/`NOTIFIER_COUNT` (a positive integer) opts into an indexed multi-instance scheme instead (`PROVIDER_<i>_NAME`/`TYPE`/..., 1-based, read in place of — not merged with — the legacy vars). A malformed count (set but not a positive integer) is a hard config error, not a silent fallback.
 - **`internal/handler.Handler`** holds `providers []providerInstance`/`notifiers []notifierInstance` instead of one of each. `WebhookMeta` tries each configured provider instance's own header-extraction in turn (safe since distinct provider types/hosts use disjoint header names). `Handle` identifies *which* instance a delivery belongs to by trying each instance's `VerifyWebhook` until one succeeds — the same mechanism as authentication, since each instance's secret is independent. `notify` fans a single event out to every configured notifier instance; if one instance's `Send` fails while others succeed, the whole call still returns an error (triggering the provider's webhook retry) rather than swallowing the partial failure, accepting that an already-successful instance may receive a duplicate message on retry.
 - **`threadstore.Key`** gained `providerName`/`notifierName` parameters, prefixing the existing `owner/repo#number` format — without this, a GitHub repo and a Forgejo repo sharing an `owner/repo` name would collide on thread state, and (now that fan-out exists) the same PR's thread in notifier A would collide with its thread in notifier B. This is a one-time, cosmetic deploy consequence for any existing in-flight PR thread: old DynamoDB rows simply stop matching the new key format (and age out via the table's existing TTL) — a PR with ongoing activity at the moment this deploys gets a fresh thread header posted once, not continued history, but no data is lost.
-- **Not yet built**: Terraform wiring for the indexed multi-instance env var scheme — this round is Go/env-var only. Planned as a purely additive Terraform follow-up (new list-of-object variables generating the indexed env vars), since the scheme is opt-in and won't change any existing single-instance Terraform variable.
+Terraform wiring for this is built (see Configuration Contract below) — `git_providers`/`notifiers` are lists from the start, each entry generating one indexed `PROVIDER_<i>_*`/`NOTIFIER_<i>_*` env-var group. There is no separate single-instance Terraform variable shape; a one-element list is simply the common case. (Earlier design-doc drafts floated an additive single-instance-plus-indexed-scheme Terraform split — superseded before merging, since collapsing to one mechanism from the start avoids maintaining two Terraform-level shapes indefinitely for marginal ergonomic benefit.)
 
 ### Configuration Contract (Terraform module inputs — as implemented)
 
 ```hcl
-variable "github" {
-  type = object({
-    app_id          = string
-    app_private_key = string
-    webhook_secret  = string
-  })
-  description = "The GitHub App's numeric ID, PEM-encoded RSA private key, and webhook secret (used to verify inbound signatures), grouped since they're only ever used together (GUD-009)."
+variable "git_providers" {
+  type = list(object({
+    name            = optional(string, "")
+    type            = string # "github" | "forgejo"
+    app_id          = optional(string, "")
+    app_private_key = optional(string, "")
+    base_url        = optional(string, "") # optional for github (Enterprise Server); required for forgejo
+    username        = optional(string, "")
+    org_allowlist   = optional(list(string), [])
+    webhook_secret  = optional(string, "")
+    token           = optional(string, "") # forgejo only
+  }))
+  description = "Every git-hosting platform instance this deployment watches, simultaneously (≥1 required). One wide object type covers both github/forgejo entries, discriminated by type, with per-type required-field validation."
   sensitive   = true
 }
 
-variable "github_org_allowlist" {
-  type        = list(string)
-  description = "GitHub organizations this deployment watches."
-}
-
-variable "github_username" {
-  type        = string
-  description = "GitHub login whose subscriptions are evaluated."
-}
-
-variable "slack" {
-  type = object({
-    credential      = string
-    delivery_method = string
+variable "notifiers" {
+  type = list(object({
+    name            = optional(string, "")
+    type            = string # "slack" (only implementation today)
+    delivery_method = optional(string, "") # "bot_token" | "incoming_webhook"
+    bot_token       = optional(string, "")
     target          = optional(string, "")
-  })
-  description = "credential: the Slack bot token or incoming webhook URL, whichever delivery_method selects. delivery_method: either \"bot_token\" or \"incoming_webhook\" — selects which Slack delivery path is used. target: Slack channel or user ID (for bot_token delivery); unused for incoming_webhook delivery. Grouped since target's relevance depends on delivery_method (GUD-009)."
+    webhook_url     = optional(string, "")
+  }))
+  description = "Every chat destination this deployment fans a notification out to, simultaneously (≥1 required)."
   sensitive   = true
 }
 ```
 
-Per GUD-005, secret values (`github.app_private_key`, `github.webhook_secret`, `slack.credential`) are passed as direct sensitive Terraform variables — the module does not read them from SSM or any other backend itself. A consumer resolves them however its own Terraform setup manages secrets before passing the value in.
+Per GUD-005, secret values (`app_private_key`/`webhook_secret`/`token` per `git_providers` entry, `bot_token`/`webhook_url` per `notifiers` entry) are passed as direct sensitive Terraform variables — the module does not read them from SSM or any other backend itself. A consumer resolves them however its own Terraform setup manages secrets before passing the value in.
+
+**Note on the variable name**: the provider-list variable is named `git_providers`, not `providers` — Terraform reserves `providers = {...}` as a module-call meta-argument for passing aliased provider configurations into a child module, so a regular input variable named `providers` would collide with that reserved syntax at the call site.
 
 ## 5. Acceptance Criteria
 

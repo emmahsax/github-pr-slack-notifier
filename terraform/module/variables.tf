@@ -1,27 +1,74 @@
 variable "function_name" {
   default     = null
-  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"github-pr-slack-notifier-<github_username>\" so multiple people's instances can coexist in one AWS account without a name collision."
+  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"github-pr-slack-notifier-<username>\", where <username> is the first configured git_providers entry's username, so multiple people's instances can coexist in one AWS account without a name collision."
   type        = string
 }
 
-variable "github" {
-  description = "The GitHub App's credentials, grouped into one object since app_id/app_private_key/webhook_secret are each referenced in exactly one place (lambda.tf's environment block) and nowhere else — a tight, single-purpose bundle. github_username/github_org_allowlist stay as their own top-level variables instead, since github_username is also load-bearing in locals.tf (function-name default, Description/Owner tags) and github_org_allowlist is deployment-scope config, not an App credential. Marked sensitive as a whole because app_private_key/webhook_secret are real secrets — Terraform can't mark sensitivity per-attribute within one object variable, so this also hides app_id (not actually sensitive) from plan output, an accepted tradeoff. `app_id` is the GitHub App's numeric ID. `app_private_key` is its PEM-encoded RSA private key. `webhook_secret` verifies inbound webhook signatures (SEC-002)."
+variable "git_providers" {
+  description = "Every git-hosting platform instance this deployment watches, simultaneously — at least one required. Each entry's `type` (\"github\" or \"forgejo\") selects which fields apply: github uses app_id/app_private_key/webhook_secret/username/org_allowlist, plus an optional base_url for a GitHub Enterprise Server instance (empty means api.github.com); forgejo uses base_url (required)/token/webhook_secret/username/org_allowlist. One wide object type covers both since Terraform requires a single uniform schema per list element; unused fields for a given type are simply left at their empty default. `name` is a free-form identifier (defaults to `type` if left empty) used only to namespace thread-store state between instances — never parsed. Marked sensitive as a whole because app_private_key/webhook_secret/token are real secrets — Terraform can't mark sensitivity per-attribute within an object, so this also hides non-secret sibling attributes (name, type, username, org_allowlist, app_id) from plan output by default; locals.tf unwraps the first entry's username via nonsensitive() specifically because it also feeds the non-sensitive function_name default and Description/Owner tags (GUD-004/GUD-006)."
   sensitive   = true
-  type = object({
-    app_id          = string
-    app_private_key = string
-    webhook_secret  = string
-  })
+  type = list(object({
+    name            = optional(string, "")
+    type            = string
+    app_id          = optional(string, "")
+    app_private_key = optional(string, "")
+    base_url        = optional(string, "")
+    username        = optional(string, "")
+    org_allowlist   = optional(list(string), [])
+    webhook_secret  = optional(string, "")
+    token           = optional(string, "")
+  }))
+
+  validation {
+    condition     = length(var.git_providers) > 0
+    error_message = "At least one git_providers entry is required."
+  }
+  validation {
+    condition     = alltrue([for p in var.git_providers : contains(["github", "forgejo"], p.type)])
+    error_message = "Each git_providers[].type must be \"github\" or \"forgejo\"."
+  }
+  validation {
+    condition     = alltrue([for p in var.git_providers : p.type != "github" || (p.app_id != "" && p.app_private_key != "" && p.webhook_secret != "" && p.username != "")])
+    error_message = "Each github-type git_providers entry requires app_id, app_private_key, webhook_secret, and username (base_url is optional, for GitHub Enterprise Server)."
+  }
+  validation {
+    condition     = alltrue([for p in var.git_providers : p.type != "forgejo" || (p.base_url != "" && p.token != "" && p.webhook_secret != "" && p.username != "")])
+    error_message = "Each forgejo-type git_providers entry requires base_url, token, webhook_secret, and username."
+  }
 }
 
-variable "github_org_allowlist" {
-  description = "GitHub organizations this deployment watches (REQ-009). The GitHub App must also be installed on each of these orgs for events to arrive at all."
-  type        = list(string)
-}
+variable "notifiers" {
+  description = "Every chat destination this deployment fans a notification out to, simultaneously — at least one required. `type` is \"slack\" (the only implementation today). `delivery_method` is \"bot_token\" (chat.postMessage, supports threading per REQ-015 — requires bot_token/target) or \"incoming_webhook\" (fixed-channel webhook, always flat messages per REQ-017 — requires webhook_url). Marked sensitive as a whole for the same reason as git_providers (bot_token/webhook_url are real secrets)."
+  sensitive   = true
+  type = list(object({
+    name            = optional(string, "")
+    type            = string
+    delivery_method = optional(string, "")
+    bot_token       = optional(string, "")
+    target          = optional(string, "")
+    webhook_url     = optional(string, "")
+  }))
 
-variable "github_username" {
-  description = "GitHub login whose subscriptions are evaluated (REQ-001)."
-  type        = string
+  validation {
+    condition     = length(var.notifiers) > 0
+    error_message = "At least one notifiers entry is required."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : n.type == "slack"])
+    error_message = "Each notifiers[].type must be \"slack\" (the only implementation today)."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : contains(["bot_token", "incoming_webhook"], n.delivery_method)])
+    error_message = "Each notifiers[].delivery_method must be \"bot_token\" or \"incoming_webhook\"."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : n.delivery_method != "bot_token" || (n.bot_token != "" && n.target != "")])
+    error_message = "Each bot_token notifiers entry requires bot_token and target."
+  }
+  validation {
+    condition     = alltrue([for n in var.notifiers : n.delivery_method != "incoming_webhook" || n.webhook_url != ""])
+    error_message = "Each incoming_webhook notifiers entry requires webhook_url."
+  }
 }
 
 variable "iam_role_name" {
@@ -46,21 +93,6 @@ variable "lambda_source" {
   })
 }
 
-variable "slack" {
-  description = "Slack delivery configuration, grouped into one object since target's relevance depends on delivery_method's value (unused for \"incoming_webhook\", required for \"bot_token\"). Marked sensitive as a whole because credential is a real secret (bot token or webhook URL) — Terraform can't mark sensitivity per-attribute within one object variable, so this also hides delivery_method/target (not actually sensitive) from plan output, an accepted tradeoff. `credential` is the Slack bot token or incoming webhook URL, whichever `delivery_method` selects. `delivery_method` is either \"bot_token\" (chat.postMessage, supports grouping a PR's activity into one Slack thread per REQ-015) or \"incoming_webhook\" (fixed-channel webhook, always flat messages per REQ-017 — Slack's incoming webhooks never return a message ts to thread against). `target` is the Slack channel ID (e.g. a dedicated \"my-prs\" channel, with the bot invited) or user ID to DM — required when `delivery_method` is \"bot_token\"; unused otherwise (the destination is baked into the webhook URL)."
-  sensitive   = true
-  type = object({
-    credential      = string
-    delivery_method = string
-    target          = optional(string, "")
-  })
-
-  validation {
-    condition     = contains(["bot_token", "incoming_webhook"], var.slack.delivery_method)
-    error_message = "slack.delivery_method must be \"bot_token\" or \"incoming_webhook\"."
-  }
-}
-
 variable "tags" {
   default     = {}
   description = "Tags merged into every resource this module creates. Description/ManagedBy/Owner/Region get sensible defaults automatically (see locals.tf) if not set here, and can be overridden by setting the same key — e.g. tags = { Owner = \"someone-else\", Environment = \"Personal\" }. Name/ResourceType can never be overridden here; they always reflect the actual resource."
@@ -78,12 +110,12 @@ variable "tags" {
 
 variable "thread_store_policy_name" {
   default     = null
-  description = "Name of the IAM inline policy granting the Lambda access to the thread-store DynamoDB table (only created when slack.delivery_method is \"bot_token\"). Defaults to PascalCase(function_name) + \"ThreadStorePolicy\"."
+  description = "Name of the IAM inline policy granting the Lambda access to the thread-store DynamoDB table (only created when any notifiers entry uses bot_token delivery). Defaults to PascalCase(function_name) + \"ThreadStorePolicy\"."
   type        = string
 }
 
 variable "thread_store_table_name" {
   default     = null
-  description = "Name of the DynamoDB table grouping a PR's notifications into one Slack thread (only created when slack.delivery_method is \"bot_token\"). Defaults to function_name + \"-threads\"."
+  description = "Name of the DynamoDB table grouping a PR's notifications into one Slack thread (only created when any notifiers entry uses bot_token delivery). Defaults to function_name + \"-threads\"."
   type        = string
 }

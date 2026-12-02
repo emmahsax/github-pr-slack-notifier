@@ -43,19 +43,22 @@ data "aws_ssm_parameter" "slack_credential" {
 module "pr_slack_notifier" {
   source = "../module"
 
-  github = {
+  git_providers = [{
+    type            = "github"
     app_id          = var.github_app_id
     app_private_key = data.aws_ssm_parameter.github_app_private_key.value
     webhook_secret  = data.aws_ssm_parameter.github_webhook_secret.value
-  }
-  github_org_allowlist = var.github_org_allowlist
-  github_username      = var.github_username
+    username        = var.github_username
+    org_allowlist   = var.github_org_allowlist
+  }]
 
-  slack = {
-    credential      = data.aws_ssm_parameter.slack_credential.value
+  notifiers = [{
+    type            = "slack"
     delivery_method = var.slack_delivery_method
+    bot_token       = var.slack_delivery_method == "bot_token" ? data.aws_ssm_parameter.slack_credential.value : ""
     target          = var.slack_target
-  }
+    webhook_url     = var.slack_delivery_method == "incoming_webhook" ? data.aws_ssm_parameter.slack_credential.value : ""
+  }]
 }
 
 output "function_url" {
