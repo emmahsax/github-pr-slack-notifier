@@ -12,8 +12,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/slack"
 )
 
 type Config struct {

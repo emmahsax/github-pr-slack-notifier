@@ -15,9 +15,9 @@ import (
 
 	"github.com/emmahsax/github-pr-slack-notifier/internal/config"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/slack"
 	"github.com/emmahsax/github-pr-slack-notifier/internal/threadstore"
 )
 

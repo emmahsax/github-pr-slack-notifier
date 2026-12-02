@@ -24,8 +24,7 @@ Incoming-webhook delivery can't thread (Slack's incoming webhooks never return a
 - `cmd/lambda/` — the Lambda entrypoint.
 - `internal/webhook/` — generic HMAC webhook signature verification, shared across providers that use GitHub's signature format.
 - `internal/provider/` — the provider-agnostic `Provider`/`Client`/`Event` interfaces and the subscription rule (REQ-001); `internal/provider/github/` — the GitHub implementation: GitHub App JWT auth, installation-token exchange, and the small slice of the GitHub REST API this needs (no `go-github` dependency, standard library only).
-- `internal/notifier/` — the provider-agnostic `Notifier` interface.
-- `internal/slack/` — the Slack `Notifier` implementation (bot token or incoming webhook), including thread replies.
+- `internal/notifier/` — the provider-agnostic `Notifier` interface; `internal/notifier/slack/` — the Slack implementation (bot token or incoming webhook), including thread replies.
 - `internal/threadstore/` — DynamoDB-backed lookup of which notification thread a PR's activity belongs to.
 - `internal/config/` — environment-variable configuration loading.
 - `internal/handler/` — ties the above together and implements the notification rules.
