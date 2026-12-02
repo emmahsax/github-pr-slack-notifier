@@ -388,15 +388,16 @@ func (h *Handler) handlePullRequest(ctx context.Context, pi providerInstance, ev
 // per notifier instance; every real notification for that PR, including
 // the very first one, is a plain threaded reply under that instance's own
 // header. A notifier instance that can't thread (incoming webhook) instead
-// gets one flat message per notification: the same header text plus the
-// action as a blockquoted line underneath.
+// gets one flat message per notification combining the header and action.
 //
 // verb is always present ("commented", "approved the PR", ...); detail is
-// the optional freeform comment/review body preview. Only "@sender" is
-// bold; the verb and detail are always plain text. url is the permalink
+// the optional freeform comment/review body preview. url is the permalink
 // to the specific comment/review, when the event carries one (comments
 // and reviews always do; merges and label changes never do) — if
-// present, verb is rendered as a link to it.
+// present, the notifier renders verb as a link to it. Each notifier
+// instance formats header/action/flat-message text in its own markup
+// (internal/notifier.Notifier's Format* methods) — handler.go never
+// constructs destination-specific markup itself.
 //
 // If one notifier instance's Send fails while others succeed, this still
 // returns an error (triggering the provider's webhook retry) rather than
@@ -405,20 +406,10 @@ func (h *Handler) handlePullRequest(ctx context.Context, pi providerInstance, ev
 // dropping something, at the cost of already-successful instances
 // possibly receiving a duplicate message on retry.
 func (h *Handler) notify(ctx context.Context, pi providerInstance, owner, repo string, pr *provider.PullRequest, senderLogin, verb, detail, url string) error {
-	header := buildHeader(owner, repo, pr)
-	action := verb
-	if url != "" {
-		action = fmt.Sprintf("<%s|%s>", url, verb)
-	}
-	var actionLine string
-	if detail != "" {
-		actionLine = fmt.Sprintf("*@%s* %s: %s", senderLogin, action, detail)
-	} else {
-		actionLine = fmt.Sprintf("*@%s* %s", senderLogin, action)
-	}
-
 	var errs []error
 	for _, ni := range h.notifiers {
+		header := ni.notifier.FormatHeader(pr.HTMLURL, owner, repo, pr.Number, pr.Author.Login, pr.Title)
+		actionLine := ni.notifier.FormatAction(senderLogin, verb, url, detail)
 		if err := h.sendToNotifier(ctx, pi, ni, owner, repo, pr, header, actionLine); err != nil {
 			errs = append(errs, fmt.Errorf("notifier %q: %w", ni.name, err))
 		}
@@ -428,7 +419,7 @@ func (h *Handler) notify(ctx context.Context, pi providerInstance, owner, repo s
 
 func (h *Handler) sendToNotifier(ctx context.Context, pi providerInstance, ni notifierInstance, owner, repo string, pr *provider.PullRequest, header, actionLine string) error {
 	if !ni.supportsThreading {
-		_, err := ni.notifier.Send(ctx, header+"\n> "+actionLine, "")
+		_, err := ni.notifier.Send(ctx, ni.notifier.FormatFlatMessage(header, actionLine), "")
 		return err
 	}
 
@@ -495,7 +486,8 @@ func (h *Handler) refreshThreadHeader(ctx context.Context, pi providerInstance, 
 		if !found {
 			continue
 		}
-		if err := ni.notifier.Update(ctx, ts, buildHeader(owner, repo, pr)); err != nil {
+		header := ni.notifier.FormatHeader(pr.HTMLURL, owner, repo, pr.Number, pr.Author.Login, pr.Title)
+		if err := ni.notifier.Update(ctx, ts, header); err != nil {
 			errs = append(errs, fmt.Errorf("notifier %q: %w", ni.name, err))
 		}
 	}
@@ -545,15 +537,6 @@ func (h *Handler) anyThreadExists(ctx context.Context, pi providerInstance, owne
 		}
 	}
 	return false
-}
-
-// buildHeader formats the "owner/repo#number (@author):" portion in bold
-// via Slack mrkdwn's single-asterisk syntax (wrapping the link markup
-// itself still renders as a clickable bold link) — the title after it
-// stays unstyled. Shared by both the thread-root header (REQ-015) and the
-// first line of a flat message (REQ-017), so this one change covers both.
-func buildHeader(owner, repo string, pr *provider.PullRequest) string {
-	return fmt.Sprintf("*<%s|%s/%s#%d> (@%s):* %s", pr.HTMLURL, owner, repo, pr.Number, pr.Author.Login, pr.Title)
 }
 
 // previewMaxLen bounds how much of a comment/review body appears inline in

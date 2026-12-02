@@ -208,3 +208,59 @@ func TestSend_IncomingWebhook(t *testing.T) {
 		t.Errorf("expected no ThreadTS from incoming webhook delivery, got %q", result.ThreadTS)
 	}
 }
+
+func TestFormatHeader(t *testing.T) {
+	n := &Notifier{}
+	got := n.FormatHeader("https://github.com/acme/widgets/pull/42", "acme", "widgets", 42, "emmahsax", "Add widget support")
+	want := "*<https://github.com/acme/widgets/pull/42|acme/widgets#42> (@emmahsax):* Add widget support"
+	if got != want {
+		t.Errorf("FormatHeader() = %q, want %q", got, want)
+	}
+}
+
+func TestFormatAction(t *testing.T) {
+	n := &Notifier{}
+
+	tests := []struct {
+		name                            string
+		sender, verb, url, detail, want string
+	}{
+		{
+			name:   "no url, no detail",
+			sender: "reviewer1", verb: "merged the PR", url: "", detail: "",
+			want: "*@reviewer1* merged the PR",
+		},
+		{
+			name:   "no url, with detail",
+			sender: "reviewer1", verb: "requested changes", url: "", detail: "please fix the typo",
+			want: "*@reviewer1* requested changes: please fix the typo",
+		},
+		{
+			name:   "with url, no detail",
+			sender: "reviewer1", verb: "approved the PR", url: "https://github.com/acme/widgets/pull/42#pullrequestreview-1", detail: "",
+			want: "*@reviewer1* <https://github.com/acme/widgets/pull/42#pullrequestreview-1|approved the PR>",
+		},
+		{
+			name:   "with url and detail",
+			sender: "reviewer1", verb: "commented", url: "https://github.com/acme/widgets/pull/42#issuecomment-1", detail: "looks good",
+			want: "*@reviewer1* <https://github.com/acme/widgets/pull/42#issuecomment-1|commented>: looks good",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := n.FormatAction(tt.sender, tt.verb, tt.url, tt.detail); got != tt.want {
+				t.Errorf("FormatAction() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFormatFlatMessage(t *testing.T) {
+	n := &Notifier{}
+	got := n.FormatFlatMessage("*header*", "*@sender* did a thing")
+	want := "*header*\n> *@sender* did a thing"
+	if got != want {
+		t.Errorf("FormatFlatMessage() = %q, want %q", got, want)
+	}
+}
