@@ -7,8 +7,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
+	"github.com/emmahsax/pr-notifier/internal/provider"
+	"github.com/emmahsax/pr-notifier/internal/provider/github"
 )
 
 // newTestClient serves fixed JSON bodies for the four subscription-check

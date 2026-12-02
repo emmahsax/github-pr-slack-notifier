@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/pr-notifier/internal/provider"
 )
 
 func TestWebhookMeta(t *testing.T) {

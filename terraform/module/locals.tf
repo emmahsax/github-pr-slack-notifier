@@ -38,7 +38,7 @@ locals {
   # function_name defaults to include active_username so multiple people's
   # instances of this module can coexist in one AWS account without a name
   # collision — override var.function_name directly if you don't want that.
-  function_name = coalesce(var.function_name, "github-pr-slack-notifier-${local.active_username}")
+  function_name = coalesce(var.function_name, "pr-notifier-${local.active_username}")
 
   # Sensible defaults so a shared/employer account deployment is
   # self-describing out of the box (GUD-004) without hand-writing ownership
@@ -54,7 +54,7 @@ locals {
     # "--" instead of ", " deliberately: AWS tag values only allow
     # letters/numbers/spaces plus . : / = + - @ (IAM's error on an invalid
     # tag value spells out the exact regex) — no commas.
-    Description = "GitHub PR-notification Lambda for ${local.active_username} -- safe to destroy on offboarding -- code at github.com/${local.active_username}/github-pr-slack-notifier"
+    Description = "GitHub PR-notification Lambda for ${local.active_username} -- safe to destroy on offboarding -- code at github.com/${local.active_username}/pr-notifier"
     ManagedBy   = "IAC"
     Owner       = local.active_username
     Region      = "us-east-2"

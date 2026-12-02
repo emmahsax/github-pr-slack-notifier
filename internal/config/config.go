@@ -13,9 +13,9 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/forgejo"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
+	"github.com/emmahsax/pr-notifier/internal/notifier/slack"
+	"github.com/emmahsax/pr-notifier/internal/provider/forgejo"
+	"github.com/emmahsax/pr-notifier/internal/provider/github"
 )
 
 // ProviderInstance is one configured git-hosting platform to watch. Name
