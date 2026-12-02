@@ -22,7 +22,11 @@ type Store interface {
 }
 
 // Key returns the stable identifier used to group a PR's notifications
-// into one thread.
-func Key(owner, repo string, number int) string {
-	return owner + "/" + repo + "#" + strconv.Itoa(number)
+// into one thread. providerName/notifierName namespace the key so (a) a
+// GitHub repo and a Forgejo repo sharing an owner/repo name never collide,
+// and (b) the same PR's thread state in one notifier instance is
+// independent of its thread state in another — each configured notifier
+// threads its own copy of a PR's activity separately.
+func Key(providerName, notifierName, owner, repo string, number int) string {
+	return providerName + "|" + notifierName + "|" + owner + "/" + repo + "#" + strconv.Itoa(number)
 }
