@@ -1,7 +1,7 @@
-// Package githubapp implements GitHub App authentication and the small
-// slice of the GitHub REST API this notifier needs, using only the
-// standard library.
-package githubapp
+// Package github implements the GitHub provider: GitHub App
+// authentication and the small slice of the GitHub REST API this
+// notifier needs, using only the standard library.
+package github
 
 import (
 	"crypto"

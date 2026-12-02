@@ -29,8 +29,7 @@ func init() {
 }
 
 func handleRequest(ctx context.Context, req events.LambdaFunctionURLRequest) (events.LambdaFunctionURLResponse, error) {
-	eventType := req.Headers["x-github-event"]
-	signature := req.Headers["x-hub-signature-256"]
+	eventType, signature := h.WebhookMeta(req.Headers)
 	body := []byte(req.Body)
 
 	if eventType == "" || signature == "" {

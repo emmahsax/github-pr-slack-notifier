@@ -22,10 +22,10 @@ Incoming-webhook delivery can't thread (Slack's incoming webhooks never return a
 ## Repo layout
 
 - `cmd/lambda/` — the Lambda entrypoint.
-- `internal/webhook/` — GitHub webhook signature verification.
-- `internal/githubapp/` — GitHub App JWT auth, installation-token exchange, and the small slice of the GitHub REST API this needs (no `go-github` dependency, standard library only).
-- `internal/slack/` — Slack delivery (bot token or incoming webhook), including thread replies.
-- `internal/threadstore/` — DynamoDB-backed lookup of which Slack thread a PR's notifications belong to.
+- `internal/webhook/` — generic HMAC webhook signature verification, shared across providers that use GitHub's signature format.
+- `internal/provider/` — the provider-agnostic `Provider`/`Client`/`Event` interfaces and the subscription rule (REQ-001); `internal/provider/github/` — the GitHub implementation: GitHub App JWT auth, installation-token exchange, and the small slice of the GitHub REST API this needs (no `go-github` dependency, standard library only).
+- `internal/notifier/` — the provider-agnostic `Notifier` interface; `internal/notifier/slack/` — the Slack implementation (bot token or incoming webhook), including thread replies.
+- `internal/threadstore/` — DynamoDB-backed lookup of which notification thread a PR's activity belongs to.
 - `internal/config/` — environment-variable configuration loading.
 - `internal/handler/` — ties the above together and implements the notification rules.
 - `terraform/module/` — a generic, parameterized Terraform module that deploys the Lambda (and, for bot-token delivery, the DynamoDB table). Nothing employer-specific is hardcoded here; a consuming repo supplies all the specifics (see "Deploying" below).

@@ -1,4 +1,4 @@
-package githubapp
+package provider_test
 
 import (
 	"context"
@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
 )
 
 // newTestClient serves fixed JSON bodies for the four subscription-check
 // endpoints, keyed by the last path segment before any query string.
-func newTestClient(t *testing.T, commits []Commit, reviews []Review, issueComments, reviewComments []Comment) *Client {
+func newTestClient(t *testing.T, commits []provider.Commit, reviews []provider.Review, issueComments, reviewComments []provider.Comment) provider.Client {
 	t.Helper()
 
 	mux := http.NewServeMux()
@@ -26,14 +29,14 @@ func newTestClient(t *testing.T, commits []Commit, reviews []Review, issueCommen
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	return &Client{httpClient: server.Client(), token: "test-token", baseURL: server.URL}
+	return github.NewInstallationClient("test-token", github.WithBaseURL(server.URL))
 }
 
 func TestIsSubscribed_Author(t *testing.T) {
 	client := newTestClient(t, nil, nil, nil, nil)
-	pr := &PullRequest{Number: 42, Author: User{Login: "emmahsax"}}
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "emmahsax"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}
@@ -43,10 +46,10 @@ func TestIsSubscribed_Author(t *testing.T) {
 }
 
 func TestIsSubscribed_Committer(t *testing.T) {
-	client := newTestClient(t, []Commit{{Author: &User{Login: "emmahsax"}}}, nil, nil, nil)
-	pr := &PullRequest{Number: 42, Author: User{Login: "someone-else"}}
+	client := newTestClient(t, []provider.Commit{{Author: &provider.User{Login: "emmahsax"}}}, nil, nil, nil)
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "someone-else"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}
@@ -56,10 +59,10 @@ func TestIsSubscribed_Committer(t *testing.T) {
 }
 
 func TestIsSubscribed_Reviewer(t *testing.T) {
-	client := newTestClient(t, nil, []Review{{User: User{Login: "emmahsax"}, State: "approved"}}, nil, nil)
-	pr := &PullRequest{Number: 42, Author: User{Login: "someone-else"}}
+	client := newTestClient(t, nil, []provider.Review{{User: provider.User{Login: "emmahsax"}, State: "approved"}}, nil, nil)
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "someone-else"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}
@@ -69,10 +72,10 @@ func TestIsSubscribed_Reviewer(t *testing.T) {
 }
 
 func TestIsSubscribed_Commenter(t *testing.T) {
-	client := newTestClient(t, nil, nil, []Comment{{User: User{Login: "emmahsax"}}}, nil)
-	pr := &PullRequest{Number: 42, Author: User{Login: "someone-else"}}
+	client := newTestClient(t, nil, nil, []provider.Comment{{User: provider.User{Login: "emmahsax"}}}, nil)
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "someone-else"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}
@@ -82,10 +85,10 @@ func TestIsSubscribed_Commenter(t *testing.T) {
 }
 
 func TestIsSubscribed_ReviewCommenter(t *testing.T) {
-	client := newTestClient(t, nil, nil, nil, []Comment{{User: User{Login: "emmahsax"}}})
-	pr := &PullRequest{Number: 42, Author: User{Login: "someone-else"}}
+	client := newTestClient(t, nil, nil, nil, []provider.Comment{{User: provider.User{Login: "emmahsax"}}})
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "someone-else"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}
@@ -101,9 +104,9 @@ func TestIsSubscribed_ReviewCommenter(t *testing.T) {
 // at all, by design.
 func TestIsSubscribed_ReviewRequestedOnly(t *testing.T) {
 	client := newTestClient(t, nil, nil, nil, nil)
-	pr := &PullRequest{Number: 42, Author: User{Login: "someone-else"}}
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "someone-else"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}
@@ -113,10 +116,10 @@ func TestIsSubscribed_ReviewRequestedOnly(t *testing.T) {
 }
 
 func TestIsSubscribed_CommitWithNoLinkedAccount(t *testing.T) {
-	client := newTestClient(t, []Commit{{Author: nil}}, nil, nil, nil)
-	pr := &PullRequest{Number: 42, Author: User{Login: "someone-else"}}
+	client := newTestClient(t, []provider.Commit{{Author: nil}}, nil, nil, nil)
+	pr := &provider.PullRequest{Number: 42, Author: provider.User{Login: "someone-else"}}
 
-	subscribed, err := IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
+	subscribed, err := provider.IsSubscribed(context.Background(), client, "acme", "widgets", pr, "emmahsax")
 	if err != nil {
 		t.Fatalf("IsSubscribed() error = %v", err)
 	}

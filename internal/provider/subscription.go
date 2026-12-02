@@ -1,4 +1,4 @@
-package githubapp
+package provider
 
 import "context"
 
@@ -7,7 +7,7 @@ import "context"
 // it, submitted a review on it, or posted a comment on it. Being requested
 // for review or @mentioned does not, by itself, subscribe them (REQ-002,
 // REQ-003) — this function never inspects reviewer requests or mentions.
-func IsSubscribed(ctx context.Context, c *Client, owner, repo string, pr *PullRequest, username string) (bool, error) {
+func IsSubscribed(ctx context.Context, c Client, owner, repo string, pr *PullRequest, username string) (bool, error) {
 	if pr.Author.Login == username {
 		return true, nil
 	}

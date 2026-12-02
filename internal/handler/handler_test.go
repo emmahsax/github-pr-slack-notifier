@@ -14,11 +14,40 @@ import (
 	"testing"
 
 	"github.com/emmahsax/github-pr-slack-notifier/internal/config"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/githubapp"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/slack"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/webhook"
 )
 
 const testSecret = "test-webhook-secret"
+
+// fakeGitHubProvider implements provider.Provider against the real
+// github.ParseEvent/WebhookMeta functions and webhook.VerifySignature, but
+// bypasses the real JWT/installation-token exchange — mirroring the
+// previous installationFor test seam — in favor of a direct client pointed
+// at a fake GitHub API server.
+type fakeGitHubProvider struct {
+	clientBaseURL string
+}
+
+func (f *fakeGitHubProvider) Name() string { return "github-fake" }
+
+func (f *fakeGitHubProvider) WebhookMeta(headers map[string]string) (string, string) {
+	return github.WebhookMeta(headers)
+}
+
+func (f *fakeGitHubProvider) VerifyWebhook(signature string, body []byte) bool {
+	return webhook.VerifySignature(testSecret, signature, body)
+}
+
+func (f *fakeGitHubProvider) ParseEvent(eventType string, body []byte) (provider.Event, error) {
+	return github.ParseEvent(eventType, body)
+}
+
+func (f *fakeGitHubProvider) Client(ctx context.Context, authRef string) (provider.Client, error) {
+	return github.NewInstallationClient("fake-token", github.WithBaseURL(f.clientBaseURL)), nil
+}
 
 // testEnv wires a Handler against a fake GitHub API server and a fake
 // Slack incoming webhook, recording every notification text sent.
@@ -27,7 +56,7 @@ type testEnv struct {
 	sent    []string
 }
 
-func newTestEnv(t *testing.T, pr githubapp.PullRequest, commits []githubapp.Commit, reviews []githubapp.Review, issueComments, reviewComments []githubapp.Comment) *testEnv {
+func newTestEnv(t *testing.T, pr provider.PullRequest, commits []provider.Commit, reviews []provider.Review, issueComments, reviewComments []provider.Comment) *testEnv {
 	t.Helper()
 
 	ghMux := http.NewServeMux()
@@ -60,14 +89,10 @@ func newTestEnv(t *testing.T, pr githubapp.PullRequest, commits []githubapp.Comm
 	}
 
 	cfg := config.Config{
-		GitHubWebhookSecret: testSecret,
-		GitHubUsername:      "emmahsax",
-		OrgAllowlist:        map[string]bool{"acme": true},
+		GitHubUsername: "emmahsax",
+		OrgAllowlist:   map[string]bool{"acme": true},
 	}
-	h := &Handler{cfg: cfg, notifier: notifier}
-	h.installationFor = func(ctx context.Context, installationID int64) (*githubapp.Client, error) {
-		return githubapp.NewInstallationClient("fake-token", githubapp.WithBaseURL(ghServer.URL)), nil
-	}
+	h := &Handler{cfg: cfg, notifier: notifier, provider: &fakeGitHubProvider{clientBaseURL: ghServer.URL}}
 
 	env.handler = h
 	return env
@@ -80,7 +105,7 @@ func sign(secret string, body []byte) string {
 }
 
 func TestHandle_RejectsInvalidSignature(t *testing.T) {
-	env := newTestEnv(t, githubapp.PullRequest{Number: 42, Author: githubapp.User{Login: "emmahsax"}}, nil, nil, nil, nil)
+	env := newTestEnv(t, provider.PullRequest{Number: 42, Author: provider.User{Login: "emmahsax"}}, nil, nil, nil, nil)
 	body := []byte(`{"action":"created"}`)
 
 	err := env.handler.Handle(context.Background(), "issue_comment", "sha256=deadbeef", body)
@@ -93,7 +118,7 @@ func TestHandle_RejectsInvalidSignature(t *testing.T) {
 }
 
 func TestHandle_IssueComment_AuthoredAndSubscribed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -118,7 +143,7 @@ func TestHandle_IssueComment_AuthoredAndSubscribed(t *testing.T) {
 }
 
 func TestHandle_IssueComment_DraftPRSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: true, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: true, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -138,7 +163,7 @@ func TestHandle_IssueComment_DraftPRSuppressed(t *testing.T) {
 }
 
 func TestHandle_IssueComment_NotSubscribedSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "someone-else"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "someone-else"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -160,7 +185,7 @@ func TestHandle_IssueComment_NotSubscribedSuppressed(t *testing.T) {
 // REQ-022 (extended): a self-authored comment still notifies, like a
 // self-submitted review — a full activity record, not a self-exclusion.
 func TestHandle_IssueComment_OwnCommentStillNotifies(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -185,7 +210,7 @@ func TestHandle_IssueComment_OwnCommentStillNotifies(t *testing.T) {
 }
 
 func TestHandle_IssueComment_OrgNotAllowlisted(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -208,7 +233,7 @@ func TestHandle_IssueComment_OrgNotAllowlisted(t *testing.T) {
 // within a review-comment thread (GitHub delivers both the same way) ---
 
 func TestHandle_PullRequestReviewComment_AuthoredAndSubscribed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -233,7 +258,7 @@ func TestHandle_PullRequestReviewComment_AuthoredAndSubscribed(t *testing.T) {
 }
 
 func TestHandle_PullRequestReviewComment_DraftPRSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -254,7 +279,7 @@ func TestHandle_PullRequestReviewComment_DraftPRSuppressed(t *testing.T) {
 }
 
 func TestHandle_PullRequestReviewComment_NotSubscribedSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "someone-else"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "someone-else"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -276,7 +301,7 @@ func TestHandle_PullRequestReviewComment_NotSubscribedSuppressed(t *testing.T) {
 
 // REQ-022 (extended): a self-authored inline comment still notifies.
 func TestHandle_PullRequestReviewComment_OwnCommentStillNotifies(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -301,7 +326,7 @@ func TestHandle_PullRequestReviewComment_OwnCommentStillNotifies(t *testing.T) {
 }
 
 func TestHandle_PullRequestReviewComment_OrgNotAllowlisted(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -322,7 +347,7 @@ func TestHandle_PullRequestReviewComment_OrgNotAllowlisted(t *testing.T) {
 }
 
 func TestHandle_PullRequestReviewComment_NonCreatedActionIgnored(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -343,7 +368,7 @@ func TestHandle_PullRequestReviewComment_NonCreatedActionIgnored(t *testing.T) {
 }
 
 func TestHandle_PullRequestReview_Approved(t *testing.T) {
-	env := newTestEnv(t, githubapp.PullRequest{}, nil, nil, nil, nil)
+	env := newTestEnv(t, provider.PullRequest{}, nil, nil, nil, nil)
 
 	body := []byte(`{
 		"action": "submitted",
@@ -364,7 +389,7 @@ func TestHandle_PullRequestReview_Approved(t *testing.T) {
 // CON-001: a review submitted with state "commented" is treated as
 // equivalent to a plain comment notification, not ignored.
 func TestHandle_PullRequestReview_Commented(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -393,7 +418,7 @@ func TestHandle_PullRequestReview_Commented(t *testing.T) {
 // — those inline comments already get their own pull_request_review_comment
 // notifications, so this bare wrapper must not also notify.
 func TestHandle_PullRequestReview_CommentedWithEmptyBodySuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -415,7 +440,7 @@ func TestHandle_PullRequestReview_CommentedWithEmptyBodySuppressed(t *testing.T)
 
 // A whitespace-only body must be treated the same as truly empty.
 func TestHandle_PullRequestReview_CommentedWithWhitespaceOnlyBodySuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -438,7 +463,7 @@ func TestHandle_PullRequestReview_CommentedWithWhitespaceOnlyBodySuppressed(t *t
 // Unlike "commented", an empty body on "approved"/"changes_requested" must
 // still notify — the verdict itself is the content.
 func TestHandle_PullRequestReview_ApprovedWithEmptyBodyStillNotifies(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -461,8 +486,8 @@ func TestHandle_PullRequestReview_ApprovedWithEmptyBodyStillNotifies(t *testing.
 // REQ-022: unlike comments and commits, a self-submitted review still
 // notifies — the user wants a Slack record of their own review verdicts.
 func TestHandle_PullRequestReview_OwnReviewStillNotifies(t *testing.T) {
-	reviews := []githubapp.Review{{User: githubapp.User{Login: "emmahsax"}}}
-	env := newTestEnv(t, githubapp.PullRequest{}, nil, reviews, nil, nil)
+	reviews := []provider.Review{{User: provider.User{Login: "emmahsax"}}}
+	env := newTestEnv(t, provider.PullRequest{}, nil, reviews, nil, nil)
 
 	body := []byte(`{
 		"action": "submitted",
@@ -488,8 +513,8 @@ func TestHandle_PullRequestReview_OwnReviewStillNotifies(t *testing.T) {
 // CON-001's empty-body suppression for a contentless "commented" review
 // applies regardless of who submitted it, including the user themself.
 func TestHandle_PullRequestReview_OwnCommentedWithEmptyBodySuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "someone-else"}}
-	reviews := []githubapp.Review{{User: githubapp.User{Login: "emmahsax"}}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "someone-else"}}
+	reviews := []provider.Review{{User: provider.User{Login: "emmahsax"}}}
 	env := newTestEnv(t, pr, nil, reviews, nil, nil)
 
 	body := []byte(`{
@@ -510,7 +535,7 @@ func TestHandle_PullRequestReview_OwnCommentedWithEmptyBodySuppressed(t *testing
 }
 
 func TestHandle_PullRequest_Merged_NotifiesAuthorRegardlessOfMerger(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -536,7 +561,7 @@ func TestHandle_PullRequest_Merged_NotifiesAuthorRegardlessOfMerger(t *testing.T
 
 func TestHandle_PullRequest_CommentAfterMergeStillSubscribed(t *testing.T) {
 	// REQ-011: a merged PR remains eligible for further comment notifications.
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Merged: true, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Merged: true, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -556,7 +581,7 @@ func TestHandle_PullRequest_CommentAfterMergeStillSubscribed(t *testing.T) {
 }
 
 func TestHandle_PullRequest_Labeled(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -576,7 +601,7 @@ func TestHandle_PullRequest_Labeled(t *testing.T) {
 }
 
 func TestHandle_PullRequest_LabeledDraftSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: true, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: true, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -596,7 +621,7 @@ func TestHandle_PullRequest_LabeledDraftSuppressed(t *testing.T) {
 }
 
 func TestHandle_PullRequest_Unlabeled(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -616,7 +641,7 @@ func TestHandle_PullRequest_Unlabeled(t *testing.T) {
 }
 
 func TestHandle_PullRequest_UnlabeledDraftSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: true, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: true, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -636,7 +661,7 @@ func TestHandle_PullRequest_UnlabeledDraftSuppressed(t *testing.T) {
 }
 
 func TestHandle_PullRequest_Synchronize_NotifiesWithCommitLink(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -661,7 +686,7 @@ func TestHandle_PullRequest_Synchronize_NotifiesWithCommitLink(t *testing.T) {
 }
 
 func TestHandle_PullRequest_Synchronize_DraftSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: true, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: true, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	body := []byte(`{
@@ -684,8 +709,8 @@ func TestHandle_PullRequest_Synchronize_DraftSuppressed(t *testing.T) {
 // REQ-022 (extended): a self-pushed commit still notifies — the user wants
 // a full activity record regardless of who performed the action.
 func TestHandle_PullRequest_Synchronize_OwnCommitStillNotifies(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "someone-else"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
-	commits := []githubapp.Commit{{Author: &githubapp.User{Login: "emmahsax"}}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "someone-else"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	commits := []provider.Commit{{Author: &provider.User{Login: "emmahsax"}}}
 	env := newTestEnv(t, pr, commits, nil, nil, nil)
 
 	body := []byte(`{
@@ -710,7 +735,7 @@ func TestHandle_PullRequest_Synchronize_OwnCommitStillNotifies(t *testing.T) {
 }
 
 func TestHandle_UnknownEventTypeIgnored(t *testing.T) {
-	env := newTestEnv(t, githubapp.PullRequest{}, nil, nil, nil, nil)
+	env := newTestEnv(t, provider.PullRequest{}, nil, nil, nil, nil)
 	body := []byte(`{}`)
 
 	if err := env.handler.Handle(context.Background(), "star", sign(testSecret, body), body); err != nil {
@@ -756,7 +781,7 @@ type sentUpdate struct {
 // (non-reply) message an incrementing timestamp, mimicking real Slack, and
 // separately records chat.update calls (identified by a non-empty "ts" in
 // the request body, which only chat.update sends).
-func newBotTokenTestEnv(t *testing.T, pr githubapp.PullRequest) (*Handler, *[]sentMessage, *[]sentUpdate) {
+func newBotTokenTestEnv(t *testing.T, pr provider.PullRequest) (*Handler, *[]sentMessage, *[]sentUpdate) {
 	t.Helper()
 
 	ghMux := http.NewServeMux()
@@ -765,10 +790,10 @@ func newBotTokenTestEnv(t *testing.T, pr githubapp.PullRequest) (*Handler, *[]se
 		_ = json.NewEncoder(w).Encode(v)
 	}
 	ghMux.HandleFunc("/repos/acme/widgets/pulls/42", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, pr) })
-	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/commits", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []githubapp.Commit{}) })
-	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/reviews", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []githubapp.Review{}) })
-	ghMux.HandleFunc("/repos/acme/widgets/issues/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []githubapp.Comment{}) })
-	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []githubapp.Comment{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/commits", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Commit{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/reviews", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Review{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/issues/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Comment{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Comment{}) })
 	ghServer := httptest.NewServer(ghMux)
 	t.Cleanup(ghServer.Close)
 
@@ -806,22 +831,19 @@ func newBotTokenTestEnv(t *testing.T, pr githubapp.PullRequest) (*Handler, *[]se
 
 	h := &Handler{
 		cfg: config.Config{
-			GitHubWebhookSecret: testSecret,
-			GitHubUsername:      "emmahsax",
-			OrgAllowlist:        map[string]bool{"acme": true},
+			GitHubUsername: "emmahsax",
+			OrgAllowlist:   map[string]bool{"acme": true},
 		},
 		notifier:    notifier,
 		threadStore: newFakeThreadStore(),
-	}
-	h.installationFor = func(ctx context.Context, installationID int64) (*githubapp.Client, error) {
-		return githubapp.NewInstallationClient("fake-token", githubapp.WithBaseURL(ghServer.URL)), nil
+		provider:    &fakeGitHubProvider{clientBaseURL: ghServer.URL},
 	}
 
 	return h, &sent, &updates
 }
 
 func TestNotify_Threading_RootHasLinkAndReplyDoesNot(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	firstComment := []byte(`{
@@ -883,7 +905,7 @@ func TestNotify_Threading_RootHasLinkAndReplyDoesNot(t *testing.T) {
 // --- title-change thread header refresh (REQ-018) ---
 
 func TestHandle_PullRequestTitleEdited_UpdatesExistingThreadHeader(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, updates := newBotTokenTestEnv(t, pr)
 
 	comment := []byte(`{
@@ -929,7 +951,7 @@ func TestHandle_PullRequestTitleEdited_UpdatesExistingThreadHeader(t *testing.T)
 }
 
 func TestHandle_PullRequestTitleEdited_NoThreadYet_NoOp(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, updates := newBotTokenTestEnv(t, pr)
 
 	edited := []byte(`{
@@ -953,7 +975,7 @@ func TestHandle_PullRequestTitleEdited_NoThreadYet_NoOp(t *testing.T) {
 // authorship/commit/review/comment action ---
 
 func TestHandle_PullRequestReopened_ThreadExistsAndNonDraft_Notifies(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	comment := []byte(`{
@@ -995,7 +1017,7 @@ func TestHandle_PullRequestReopened_ThreadExistsAndNonDraft_Notifies(t *testing.
 }
 
 func TestHandle_PullRequestReopened_NoExistingThread_NoOp(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	reopened := []byte(`{
@@ -1014,7 +1036,7 @@ func TestHandle_PullRequestReopened_NoExistingThread_NoOp(t *testing.T) {
 }
 
 func TestHandle_PullRequestReopened_DraftSuppressed(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	comment := []byte(`{
@@ -1045,7 +1067,7 @@ func TestHandle_PullRequestReopened_DraftSuppressed(t *testing.T) {
 }
 
 func TestHandle_PullRequestClosedWithoutMerge_ThreadExistsAndNonDraft_Notifies(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	comment := []byte(`{
@@ -1084,7 +1106,7 @@ func TestHandle_PullRequestClosedWithoutMerge_ThreadExistsAndNonDraft_Notifies(t
 }
 
 func TestHandle_PullRequestClosedWithoutMerge_NoExistingThread_NoOp(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	closed := []byte(`{
@@ -1103,7 +1125,7 @@ func TestHandle_PullRequestClosedWithoutMerge_NoExistingThread_NoOp(t *testing.T
 }
 
 func TestHandle_PullRequestMerged_DoesNotAlsoFireClosedNotification(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
 	h, sent, _ := newBotTokenTestEnv(t, pr)
 
 	comment := []byte(`{
@@ -1145,7 +1167,7 @@ func TestHandle_PullRequestReopened_FlatDeliveryNoOp(t *testing.T) {
 	// Incoming-webhook delivery has no thread store, so there's no way to
 	// tell whether the user was ever subscribed — always a silent no-op,
 	// same treatment as REQ-018's title-refresh for this delivery method.
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	reopened := []byte(`{
@@ -1164,7 +1186,7 @@ func TestHandle_PullRequestReopened_FlatDeliveryNoOp(t *testing.T) {
 }
 
 func TestHandle_PullRequestEdited_NonTitleChange_Ignored(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	edited := []byte(`{
@@ -1184,7 +1206,7 @@ func TestHandle_PullRequestEdited_NonTitleChange_Ignored(t *testing.T) {
 }
 
 func TestHandle_PullRequestTitleEdited_FlatDeliveryNoOp(t *testing.T) {
-	pr := githubapp.PullRequest{Number: 42, Draft: false, Author: githubapp.User{Login: "emmahsax"}}
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
 	env := newTestEnv(t, pr, nil, nil, nil, nil)
 
 	edited := []byte(`{

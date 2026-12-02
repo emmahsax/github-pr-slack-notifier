@@ -12,25 +12,28 @@ import (
 	"os"
 	"strings"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/slack"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
+	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
 )
 
 type Config struct {
-	// GitHubWebhookSecret verifies inbound webhook signatures (SEC-002).
-	GitHubWebhookSecret string
-	// GitHubAppID is the GitHub App's numeric ID, used as the JWT issuer.
-	GitHubAppID string
-	// GitHubAppPrivateKey is the App's PEM-encoded RSA private key.
-	GitHubAppPrivateKey []byte
-	// GitHubUsername is the GitHub login whose subscriptions are evaluated (REQ-001).
-	GitHubUsername string
-	// OrgAllowlist is the set of GitHub organizations this deployment watches (REQ-009).
-	OrgAllowlist map[string]bool
+	// ProviderType selects which git-hosting platform delivers webhooks.
+	// Empty is equivalent to "github", the only implementation today.
+	ProviderType string
+	// GitHub is the GitHub App configuration (SEC-002), used when
+	// ProviderType is "github" (or empty).
+	GitHub github.Config
+
 	// NotifierType selects which chat destination delivers notifications.
 	// Empty is equivalent to "slack", the only implementation today.
 	NotifierType string
 	// Slack is the notification delivery configuration (REQ-013/REQ-014).
 	Slack slack.Config
+
+	// GitHubUsername is the GitHub login whose subscriptions are evaluated (REQ-001).
+	GitHubUsername string
+	// OrgAllowlist is the set of GitHub organizations this deployment watches (REQ-009).
+	OrgAllowlist map[string]bool
 	// ThreadStoreTableName is the DynamoDB table used to group a PR's
 	// notifications into one Slack thread (REQ-015). Required when
 	// Slack.Method is bot_token; unused for incoming_webhook, which can't
@@ -50,12 +53,21 @@ func Load() (Config, error) {
 		return v
 	}
 
-	cfg := Config{
-		GitHubWebhookSecret: req("GITHUB_WEBHOOK_SECRET"),
-		GitHubAppID:         req("GITHUB_APP_ID"),
-		GitHubAppPrivateKey: []byte(req("GITHUB_APP_PRIVATE_KEY")),
-		GitHubUsername:      req("GITHUB_USERNAME"),
+	cfg := Config{}
+
+	cfg.ProviderType = os.Getenv("PROVIDER_TYPE")
+	switch cfg.ProviderType {
+	case "", "github":
+		cfg.GitHub = github.Config{
+			WebhookSecret: req("GITHUB_WEBHOOK_SECRET"),
+			AppID:         req("GITHUB_APP_ID"),
+			AppPrivateKey: []byte(req("GITHUB_APP_PRIVATE_KEY")),
+		}
+	default:
+		errs = append(errs, fmt.Sprintf("PROVIDER_TYPE=%q (must be %q)", cfg.ProviderType, "github"))
 	}
+
+	cfg.GitHubUsername = req("GITHUB_USERNAME")
 
 	orgs := req("GITHUB_ORG_ALLOWLIST")
 	cfg.OrgAllowlist = map[string]bool{}
