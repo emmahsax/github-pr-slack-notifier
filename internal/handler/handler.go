@@ -13,13 +13,13 @@ import (
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/config"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/forgejo"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/threadstore"
+	"github.com/emmahsax/pr-notifier/internal/config"
+	"github.com/emmahsax/pr-notifier/internal/notifier"
+	"github.com/emmahsax/pr-notifier/internal/notifier/slack"
+	"github.com/emmahsax/pr-notifier/internal/provider"
+	"github.com/emmahsax/pr-notifier/internal/provider/forgejo"
+	"github.com/emmahsax/pr-notifier/internal/provider/github"
+	"github.com/emmahsax/pr-notifier/internal/threadstore"
 )
 
 // ErrInvalidSignature is returned by Handle when the webhook signature

@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/webhook"
+	"github.com/emmahsax/pr-notifier/internal/provider"
+	"github.com/emmahsax/pr-notifier/internal/webhook"
 )
 
 // ParseEvent decodes a GitHub webhook body of the given event type into

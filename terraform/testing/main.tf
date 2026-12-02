@@ -26,17 +26,17 @@ provider "aws" {}
 # references — this harness resolves them from SSM itself, prefixed with
 # github_username to keep instances distinct if ever shared in one account.
 data "aws_ssm_parameter" "github_app_private_key" {
-  name            = "/github-pr-slack-notifier/${var.github_username}/github-app-private-key"
+  name            = "/pr-notifier/${var.github_username}/github-app-private-key"
   with_decryption = true
 }
 
 data "aws_ssm_parameter" "github_webhook_secret" {
-  name            = "/github-pr-slack-notifier/${var.github_username}/github-webhook-secret"
+  name            = "/pr-notifier/${var.github_username}/github-webhook-secret"
   with_decryption = true
 }
 
 data "aws_ssm_parameter" "slack_credential" {
-  name            = "/github-pr-slack-notifier/${var.github_username}/slack-credential"
+  name            = "/pr-notifier/${var.github_username}/slack-credential"
   with_decryption = true
 }
 

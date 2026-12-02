@@ -1,5 +1,5 @@
 version: 2
-project_name: github-pr-slack-notifier
+project_name: pr-notifier
 
 archives:
   - files:

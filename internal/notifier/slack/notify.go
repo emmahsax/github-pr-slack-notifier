@@ -15,7 +15,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier"
+	"github.com/emmahsax/pr-notifier/internal/notifier"
 )
 
 // Method selects which Slack delivery mechanism a Config uses.

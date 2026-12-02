@@ -1,6 +1,6 @@
-# GitHub PR → Slack Notifier
+# PR Notifier
 
-A project designed to provide Slack notifications when GitHub PRs change: get pinged in Slack when a pull request you're **"subscribed"** to gets a comment, an approval, a changes-requested review, a merge, a new commit, or a label added/removed — but only for PRs that are ready for review (not draft), and only when you took an explicit prior action on that PR (authored it, pushed a commit, reviewed it, or commented on it). Being requested for review or @mentioned does *not* count as "subscribed".
+A project designed to provide Slack notifications when a pull request changes: get pinged in Slack when a PR you're **"subscribed"** to gets a comment, an approval, a changes-requested review, a merge, a new commit, or a label added/removed — but only for PRs that are ready for review (not draft), and only when you took an explicit prior action on that PR (authored it, pushed a commit, reviewed it, or commented on it). Being requested for review or @mentioned does *not* count as "subscribed". Supports watching GitHub and/or Forgejo simultaneously (including self-hosted/Enterprise instances), notifying one or more Slack destinations.
 
 Full requirements and design rationale: [`docs/design-pr-subscription-notifier.md`](docs/design-pr-subscription-notifier.md).
 
@@ -40,7 +40,7 @@ Incoming-webhook delivery can't thread (Slack's incoming webhooks never return a
    - Metadata: Read-only (required by default)
 3. Subscribe to webhook events: `Issue comment`, `Pull request review`, `Pull request review comment`, `Pull request`. `Pull request review comment` is easy to miss — without it, inline diff comments (GitHub's `#discussion_r...` URLs, as opposed to `#issuecomment-...`) and their thread replies never reach the Lambda at all (not a bug to debug — GitHub simply never sends the delivery if the App isn't subscribed).
 4. Webhook URL: the Lambda Function URL, once deployed (see "Deploying"). You can also point it at a placeholder and update it after the first `terraform apply`.
-5. Generate and download a webhook secret and a private key (`.pem`), and take note of the App ID. The Terraform module takes these as a direct sensitive input, as one entry of the `git_providers` list (`git_providers = [{ type = "github", app_id, app_private_key, webhook_secret, ... }]`) rather than reading them from any particular backend itself — store them however your Terraform setup already manages secrets (SSM Parameter Store, encrypted tfvars, etc.) and resolve them to values before passing them to the module. If using SSM, I recommend prefixing parameter names with your GitHub username to keep instances distinct if this is ever deployed for more than one person in the same account, e.g. `/github-pr-slack-notifier/<username>/github-app-private-key`.
+5. Generate and download a webhook secret and a private key (`.pem`), and take note of the App ID. The Terraform module takes these as a direct sensitive input, as one entry of the `git_providers` list (`git_providers = [{ type = "github", app_id, app_private_key, webhook_secret, ... }]`) rather than reading them from any particular backend itself — store them however your Terraform setup already manages secrets (SSM Parameter Store, encrypted tfvars, etc.) and resolve them to values before passing them to the module. If using SSM, I recommend prefixing parameter names with your GitHub username to keep instances distinct if this is ever deployed for more than one person in the same account, e.g. `/pr-notifier/<username>/github-app-private-key`.
 6. Install the App on whichever GitHub organization(s)/repositories you want notifications from.
 
 ## Slack setup
@@ -70,31 +70,31 @@ This module is meant to be consumed by reference (a git source + version tag), n
 
 The module itself never talks to SSM (or any other secrets backend) — it just takes plaintext values. If you're using SSM, resolve them in your own consumer config first.
 
-NOTE: the example below is using v0.0.6 as an example. You can use whichever [existing release](https://github.com/emmahsax/github-pr-slack-notifier/releases) you wish.
+NOTE: the example below is using v1.0.0 as an example. You can use whichever [existing release](https://github.com/emmahsax/pr-notifier/releases) you wish.
 
 ```hcl
 data "aws_ssm_parameter" "github_app_private_key" {
-  name            = "/github-pr-slack-notifier/emmahsax/github-app-private-key"
+  name            = "/pr-notifier/emmahsax/github-app-private-key"
   with_decryption = true
 }
 
 data "aws_ssm_parameter" "github_webhook_secret" {
-  name            = "/github-pr-slack-notifier/emmahsax/github-webhook-secret"
+  name            = "/pr-notifier/emmahsax/github-webhook-secret"
   with_decryption = true
 }
 
 data "aws_ssm_parameter" "slack_credential" {
-  name            = "/github-pr-slack-notifier/emmahsax/slack-credential"
+  name            = "/pr-notifier/emmahsax/slack-credential"
   with_decryption = true
 }
 
-module "pr_slack_notifier" {
+module "pr_notifier" {
   # The ref must be a literal string here — Terraform resolves a module's source
   # address during `terraform init`, before any locals/variables are
   # evaluated, so interpolation is never allowed in `source`, not even from
   # a local. Update this by hand to match lambda_source.github_release_version below when
   # bumping versions; nothing enforces the two staying in sync.
-  source = "git::https://github.com/emmahsax/github-pr-slack-notifier.git//terraform/module?ref=v0.0.6"
+  source = "git::https://github.com/emmahsax/pr-notifier.git//terraform/module?ref=v1.0.0"
 
   # git_providers/notifiers are lists — every entry is watched/notified
   # simultaneously. A single-provider/single-notifier deployment (the
@@ -114,12 +114,12 @@ module "pr_slack_notifier" {
   # entirely if you don't have a local build and don't want the module
   # fetching one itself.
   lambda_source = {
-    # Defaults to this repo's own emmahsax/github-pr-slack-notifier —
+    # Defaults to this repo's own emmahsax/pr-notifier —
     # only set it if you're running from a fork.
-    github_release_repo = "emmahsax/github-pr-slack-notifier"
+    github_release_repo = "emmahsax/pr-notifier"
 
     # Keep this matching source's ref above, by hand.
-    github_release_version = "v0.0.6"
+    github_release_version = "v1.0.0"
 
     zip_path = "${path.module}/../../dist/lambda.zip"
   }
@@ -140,7 +140,7 @@ If your Terraform setup already manages secrets some other way (e.g. encrypted t
 `lambda_source` is not **required** — most people planning/applying this module need neither of its fields set, only whoever is actually pushing a Lambda code update. The module resolves the code to deploy in this priority order, highest first:
 
 1. **`lambda_source.zip_path`** resolves to a real local file (default `../../dist/lambda.zip`, i.e. `task build`'s output). This always wins — it's the explicit "I'm actively changing the code and testing it" signal, so it overrides everything else even if `lambda_source.github_release_version` is also set.
-2. **`lambda_source.github_release_version`** is set and `zip_path` didn't resolve to a file. The module downloads that tag's `lambda.zip` release asset itself from `lambda_source.github_release_repo` (defaults to this repo's own `emmahsax/github-pr-slack-notifier` — override it if you're running from a fork, otherwise you'll silently deploy someone else's build) via the `hashicorp/http` and `hashicorp/local` providers, and deploys that — no local build, no CI pipeline step, no pre-apply hook required. This is the option for non-interactive runners (Spacelift, Atlantis, CI-driven `apply`, Terrateam, etc) and for teammates who just want "whatever the pinned version is" without building anything.
+2. **`lambda_source.github_release_version`** is set and `zip_path` didn't resolve to a file. The module downloads that tag's `lambda.zip` release asset itself from `lambda_source.github_release_repo` (defaults to this repo's own `emmahsax/pr-notifier` — override it if you're running from a fork, otherwise you'll silently deploy someone else's build) via the `hashicorp/http` and `hashicorp/local` providers, and deploys that — no local build, no CI pipeline step, no pre-apply hook required. This is the option for non-interactive runners (Spacelift, Atlantis, CI-driven `apply`, Terrateam, etc) and for teammates who just want "whatever the pinned version is" without building anything.
 3. **`lambda_source.zip_path` doesn't resolve to a file, and `lambda_source.github_release_version` is `null`** (its default). Note this isn't "neither field is set" — `zip_path` always has *some* value (its own default, or an explicit override) whether or not a file actually exists there; what puts you in this tier is that path not resolving, not the version being unset. The module falls back to whatever code is already deployed, so `plan`/`apply` is a clean no-op — this works because options 1 and 2 both mirror their bytes to the same fixed internal path (see `lambda_deploy.tf`) before `aws_lambda_function` ever sees them, so that path's value never changes between applies regardless of which option last won or which machine/runner applied it; combined with this tier's `source_code_hash` matching whatever's already deployed, neither attribute the AWS provider watches for a code update ever actually differs, so it never re-reads any file, whether or not one exists on disk. This is the default for most consumer files, and is also what a *first-ever* apply falls back to if it has neither a local build nor `github_release_version` set — with no existing function yet, that first apply will fail, so a genuinely fresh deployment needs one of the first two options at least once.
 
 ### Additional Costs and Notes
@@ -156,7 +156,7 @@ When either `lambda_source.zip_path` or `lambda_source.github_release_version` i
 
 The module auto-generates `Description`/`ManagedBy`/`Owner`/`Region` tags (defaulting to an auto-generated sentence, `"IAC"`, the first `git_providers` entry's username, and `"us-east-2"` respectively), so a shared/employer account deployment is self-describing without hand-writing ownership prose. That's the whole point of deploying via a visible thin consumer block instead of running this somewhere only you can see: a teammate should be able to find and destroy it without your involvement. Override any of these by setting the same key in the single `tags` variable, e.g. `tags = { Owner = "someone-else", Environment = "Personal" }`. Every taggable resource also gets `Name` and `ResourceType` tags — these two are always accurate to the actual resource and can never be overridden via `tags`, unlike everything else.
 
-`function_name` defaults to `"github-pr-slack-notifier-<username>"` (the first `git_providers` entry's username) so multiple people's instances can coexist in one AWS account without colliding. Every other AWS resource name (Lambda function, IAM role, IAM policy, DynamoDB table) has its own override variable (`lambda_function_name`, `iam_role_name`, `thread_store_policy_name`, `thread_store_table_name`) that defaults to a name derived from `function_name` — dash-case for Lambda/DynamoDB, PascalCase for IAM — so the username flows through into the IAM names too by default. Pass any of them explicitly if you want something other than the default.
+`function_name` defaults to `"pr-notifier-<username>"` (the first `git_providers` entry's username) so multiple people's instances can coexist in one AWS account without colliding. Every other AWS resource name (Lambda function, IAM role, IAM policy, DynamoDB table) has its own override variable (`lambda_function_name`, `iam_role_name`, `thread_store_policy_name`, `thread_store_table_name`) that defaults to a name derived from `function_name` — dash-case for Lambda/DynamoDB, PascalCase for IAM — so the username flows through into the IAM names too by default. Pass any of them explicitly if you want something other than the default.
 
 After `terraform apply`, take the `function_url` output and set it as the GitHub App's webhook URL.
 
@@ -165,7 +165,7 @@ After `terraform apply`, take the `function_url` output and set it as the GitHub
 To deploy Terraform based on your local repository (e.g. if you're making changes on the repository), you can pull a local source:
 
 ```hcl
-source = "/path/to/github-pr-slack-notifier/terraform/module"
+source = "/path/to/pr-notifier/terraform/module"
 ```
 
 ## Kill switch
@@ -204,17 +204,17 @@ In practice: **effectively $0/month**, comfortably inside AWS's perpetual free t
 
 ### Contributing
 
-To submit a feature request, bug ticket, etc, please submit an official [GitHub issue](https://github.com/emmahsax/github-pr-slack-notifier/issues/new). To copy or make changes, please [fork this repository](https://github.com/emmahsax/github-pr-slack-notifier/fork). When/if you'd like to contribute back to this upstream, please create a pull request on this repository.
+To submit a feature request, bug ticket, etc, please submit an official [GitHub issue](https://github.com/emmahsax/pr-notifier/issues/new). To copy or make changes, please [fork this repository](https://github.com/emmahsax/pr-notifier/fork). When/if you'd like to contribute back to this upstream, please create a pull request on this repository.
 
 Please follow included Issue Template(s) and Pull Request Template(s) when creating issues or pull requests.
 
 ### Security Policy
 
-To report any security vulnerabilities, please view this repository's [Security Policy](https://github.com/emmahsax/github-pr-slack-notifier/security/policy).
+To report any security vulnerabilities, please view this repository's [Security Policy](https://github.com/emmahsax/pr-notifier/security/policy).
 
 ### Licensing
 
-For information on licensing, please see [LICENSE.md](https://github.com/emmahsax/github-pr-slack-notifier/blob/main/LICENSE.md).
+For information on licensing, please see [LICENSE.md](https://github.com/emmahsax/pr-notifier/blob/main/LICENSE.md).
 
 ### Code of Conduct
 
@@ -225,4 +225,4 @@ When interacting with this repository, please follow [Contributor Covenant's Cod
 To make a new release:
 
 1. Merge the pull request via the big green button
-1. Trigger a new workflow from [GitHub Actions](https://github.com/emmahsax/github-pr-slack-notifier/actions/workflows/release.yml) and pass in the next sensible semantic version (including the `v` prefix). [GoReleaser](https://goreleaser.com) builds and publishes `lambda.zip` and `checksums.txt`
+1. Trigger a new workflow from [GitHub Actions](https://github.com/emmahsax/pr-notifier/actions/workflows/release.yml) and pass in the next sensible semantic version (including the `v` prefix). [GoReleaser](https://goreleaser.com) builds and publishes `lambda.zip` and `checksums.txt`

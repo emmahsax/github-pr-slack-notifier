@@ -11,8 +11,8 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-lambda-go/lambda"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/config"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/handler"
+	"github.com/emmahsax/pr-notifier/internal/config"
+	"github.com/emmahsax/pr-notifier/internal/handler"
 )
 
 var h *handler.Handler

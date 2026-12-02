@@ -5,7 +5,7 @@ import (
 	"fmt"
 
 	sdk "codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4"
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/pr-notifier/internal/provider"
 )
 
 func toUser(u *sdk.User) provider.User {

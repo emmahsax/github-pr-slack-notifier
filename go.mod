@@ -1,4 +1,4 @@
-module github.com/emmahsax/github-pr-slack-notifier
+module github.com/emmahsax/pr-notifier
 
 go 1.26.0
 

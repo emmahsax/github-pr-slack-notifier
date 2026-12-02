@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+	"github.com/emmahsax/pr-notifier/internal/provider"
 )
 
 func (c *Client) PullRequest(ctx context.Context, owner, repo string, number int) (*provider.PullRequest, error) {

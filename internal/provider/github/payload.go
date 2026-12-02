@@ -1,6 +1,6 @@
 package github
 
-import "github.com/emmahsax/github-pr-slack-notifier/internal/provider"
+import "github.com/emmahsax/pr-notifier/internal/provider"
 
 // Repository is the subset of GitHub's repository object present on every
 // webhook payload this notifier handles.

@@ -6,6 +6,6 @@ slack_target           = "C0123456789"
 
 # Before applying, make sure these SSM SecureString parameters exist in the
 # target account (see main.tf for the exact names this harness expects):
-#   /github-pr-slack-notifier/<github_username>/github-app-private-key
-#   /github-pr-slack-notifier/<github_username>/github-webhook-secret
-#   /github-pr-slack-notifier/<github_username>/slack-credential
+#   /pr-notifier/<github_username>/github-app-private-key
+#   /pr-notifier/<github_username>/github-webhook-secret
+#   /pr-notifier/<github_username>/slack-credential
