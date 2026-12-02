@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/emmahsax/github-pr-slack-notifier/internal/notifier/slack"
@@ -17,34 +18,54 @@ import (
 	"github.com/emmahsax/github-pr-slack-notifier/internal/provider/github"
 )
 
-type Config struct {
-	// ProviderType selects which git-hosting platform delivers webhooks.
-	// Empty is equivalent to "github", the only implementation today.
-	ProviderType string
-	// GitHub is the GitHub App configuration (SEC-002), used when
-	// ProviderType is "github" (or empty). Username/OrgAllowlist here are
-	// per-provider, not shared: a GitHub login/org list and a Forgejo one
-	// can legitimately differ.
-	GitHub github.Config
-	// Forgejo is the Forgejo instance configuration, used when
-	// ProviderType is "forgejo".
+// ProviderInstance is one configured git-hosting platform to watch. Name
+// is a free-form identifier (defaults to Type when unset) used only to
+// namespace thread-store keys between instances — never parsed or
+// otherwise interpreted. Exactly one of GitHub/Forgejo is meaningful,
+// selected by Type.
+type ProviderInstance struct {
+	Name    string
+	Type    string // "github" | "forgejo"
+	GitHub  github.Config
 	Forgejo forgejo.Config
+}
 
-	// NotifierType selects which chat destination delivers notifications.
-	// Empty is equivalent to "slack", the only implementation today.
-	NotifierType string
-	// Slack is the notification delivery configuration (REQ-013/REQ-014).
+// NotifierInstance is one configured chat destination to deliver
+// notifications to. Name is a free-form identifier (defaults to Type when
+// unset) used only to namespace thread-store keys between instances.
+type NotifierInstance struct {
+	Name  string
+	Type  string // "slack" (only implementation today)
 	Slack slack.Config
+}
 
-	// ThreadStoreTableName is the DynamoDB table used to group a PR's
-	// notifications into one Slack thread (REQ-015). Required when
-	// Slack.Method is bot_token; unused for incoming_webhook, which can't
-	// thread (REQ-017).
+type Config struct {
+	// Providers is every git-hosting platform instance this deployment
+	// watches simultaneously. Always has at least one entry after Load().
+	Providers []ProviderInstance
+	// Notifiers is every chat destination this deployment fans a
+	// notification out to simultaneously. Always has at least one entry
+	// after Load().
+	Notifiers []NotifierInstance
+
+	// ThreadStoreTableName is the single DynamoDB table shared by every
+	// notifier instance that needs threading (REQ-015) — each instance's
+	// rows are namespaced by threadstore.Key, so one table serves all of
+	// them. Required when at least one notifier instance uses bot_token
+	// delivery; unused otherwise.
 	ThreadStoreTableName string
 }
 
 // Load reads Config from environment variables, returning an error naming
 // every missing or invalid required value.
+//
+// Providers and notifiers are each configured one of two ways, chosen
+// independently: the legacy single-instance scheme (PROVIDER_TYPE plus
+// flat GITHUB_*/FORGEJO_* vars; NOTIFIER_TYPE plus flat SLACK_* vars) —
+// unchanged since this was the only scheme, so no existing deployment's
+// env vars need to change — or, when PROVIDER_COUNT/NOTIFIER_COUNT is set,
+// an indexed multi-instance scheme (PROVIDER_<i>_NAME/TYPE/..., 1-based)
+// that's read instead of (not merged with) the legacy vars.
 func Load() (Config, error) {
 	var errs []string
 	req := func(name string) string {
@@ -54,65 +75,191 @@ func Load() (Config, error) {
 		}
 		return v
 	}
-	orgAllowlist := func(csv string) map[string]bool {
-		allowlist := map[string]bool{}
-		for _, org := range strings.Split(csv, ",") {
-			org = strings.TrimSpace(org)
-			if org != "" {
-				allowlist[org] = true
-			}
-		}
-		return allowlist
-	}
+	get := os.Getenv
 
 	cfg := Config{}
 
-	cfg.ProviderType = os.Getenv("PROVIDER_TYPE")
-	switch cfg.ProviderType {
-	case "", "github":
-		cfg.GitHub = github.Config{
-			WebhookSecret: req("GITHUB_WEBHOOK_SECRET"),
-			AppID:         req("GITHUB_APP_ID"),
-			AppPrivateKey: []byte(req("GITHUB_APP_PRIVATE_KEY")),
-			Username:      req("GITHUB_USERNAME"),
-			OrgAllowlist:  orgAllowlist(req("GITHUB_ORG_ALLOWLIST")),
-		}
-	case "forgejo":
-		cfg.Forgejo = forgejo.Config{
-			BaseURL:       req("FORGEJO_BASE_URL"),
-			Token:         req("FORGEJO_TOKEN"),
-			WebhookSecret: req("FORGEJO_WEBHOOK_SECRET"),
-			Username:      req("FORGEJO_USERNAME"),
-			OrgAllowlist:  orgAllowlist(req("FORGEJO_ORG_ALLOWLIST")),
-		}
-	default:
-		errs = append(errs, fmt.Sprintf("PROVIDER_TYPE=%q (must be %q or %q)", cfg.ProviderType, "github", "forgejo"))
-	}
+	providers, providerErrs := loadProviders(req, get)
+	errs = append(errs, providerErrs...)
+	cfg.Providers = providers
 
-	cfg.NotifierType = os.Getenv("NOTIFIER_TYPE")
-	switch cfg.NotifierType {
-	case "", "slack":
-	default:
-		errs = append(errs, fmt.Sprintf("NOTIFIER_TYPE=%q (must be %q)", cfg.NotifierType, "slack"))
-	}
+	notifiers, notifierErrs := loadNotifiers(req, get)
+	errs = append(errs, notifierErrs...)
+	cfg.Notifiers = notifiers
 
-	method := slack.Method(req("SLACK_DELIVERY_METHOD"))
-	cfg.Slack.Method = method
-	switch method {
-	case slack.MethodBotToken:
-		cfg.Slack.BotToken = req("SLACK_BOT_TOKEN")
-		cfg.Slack.Target = req("SLACK_TARGET")
+	needsThreadStore := false
+	for _, n := range cfg.Notifiers {
+		if n.Slack.Method == slack.MethodBotToken {
+			needsThreadStore = true
+			break
+		}
+	}
+	if needsThreadStore {
 		cfg.ThreadStoreTableName = req("THREAD_STORE_TABLE_NAME")
-	case slack.MethodIncomingWebhook:
-		cfg.Slack.WebhookURL = req("SLACK_WEBHOOK_URL")
-	default:
-		if method != "" {
-			errs = append(errs, fmt.Sprintf("SLACK_DELIVERY_METHOD=%q (must be %q or %q)", method, slack.MethodBotToken, slack.MethodIncomingWebhook))
-		}
 	}
 
 	if len(errs) > 0 {
 		return Config{}, errors.New("config: missing/invalid required values: " + strings.Join(errs, ", "))
 	}
 	return cfg, nil
+}
+
+func parseOrgAllowlist(csv string) map[string]bool {
+	allowlist := map[string]bool{}
+	for _, org := range strings.Split(csv, ",") {
+		org = strings.TrimSpace(org)
+		if org != "" {
+			allowlist[org] = true
+		}
+	}
+	return allowlist
+}
+
+// positiveCount reads name as a positive integer count, reporting
+// (0, false) when unset (the legacy single-instance scheme applies) and
+// an error when set but not a positive integer — an explicit opt-in to
+// multi-instance mode is assumed to mean it, so a malformed count fails
+// loudly rather than silently falling back to the legacy scheme.
+func positiveCount(name string) (int, string) {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return 0, ""
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Sprintf("%s=%q (must be a positive integer)", name, raw)
+	}
+	return n, ""
+}
+
+// buildProviderInstance constructs a ProviderInstance of typ, reading
+// each field as fieldPrefix+FIELD via req/get — callers supply fieldPrefix
+// differently for the legacy flat scheme ("GITHUB_"/"FORGEJO_", type
+// already implied by which prefix is used) vs. the indexed multi-instance
+// scheme ("PROVIDER_<i>_", shared across types since typ comes from
+// PROVIDER_<i>_TYPE instead). typeVarName is the actual env var name typ
+// was read from, used only to phrase an "unrecognized type" error
+// correctly — it's unrelated to fieldPrefix in the legacy scheme (typ
+// comes from bare PROVIDER_TYPE, but fieldPrefix is per-type GITHUB_/FORGEJO_).
+func buildProviderInstance(name, typ, typeVarName, fieldPrefix string, req, get func(string) string) (ProviderInstance, []string) {
+	inst := ProviderInstance{Name: name, Type: typ}
+	var errs []string
+	switch typ {
+	case "github":
+		inst.GitHub = github.Config{
+			BaseURL:       get(fieldPrefix + "BASE_URL"), // optional; empty means api.github.com
+			WebhookSecret: req(fieldPrefix + "WEBHOOK_SECRET"),
+			AppID:         req(fieldPrefix + "APP_ID"),
+			AppPrivateKey: []byte(req(fieldPrefix + "APP_PRIVATE_KEY")),
+			Username:      req(fieldPrefix + "USERNAME"),
+			OrgAllowlist:  parseOrgAllowlist(req(fieldPrefix + "ORG_ALLOWLIST")),
+		}
+	case "forgejo":
+		inst.Forgejo = forgejo.Config{
+			BaseURL:       req(fieldPrefix + "BASE_URL"),
+			Token:         req(fieldPrefix + "TOKEN"),
+			WebhookSecret: req(fieldPrefix + "WEBHOOK_SECRET"),
+			Username:      req(fieldPrefix + "USERNAME"),
+			OrgAllowlist:  parseOrgAllowlist(req(fieldPrefix + "ORG_ALLOWLIST")),
+		}
+	default:
+		errs = append(errs, fmt.Sprintf("%s=%q (must be %q or %q)", typeVarName, typ, "github", "forgejo"))
+	}
+	return inst, errs
+}
+
+func legacyProviderFieldPrefix(typ string) string {
+	switch typ {
+	case "forgejo":
+		return "FORGEJO_"
+	default:
+		return "GITHUB_" // "github" or "" (defaulted below) both read the GitHub-prefixed vars
+	}
+}
+
+func loadProviders(req, get func(string) string) ([]ProviderInstance, []string) {
+	count, countErr := positiveCount("PROVIDER_COUNT")
+	if countErr != "" {
+		return nil, []string{countErr}
+	}
+
+	if count == 0 {
+		typ := os.Getenv("PROVIDER_TYPE")
+		if typ == "" {
+			typ = "github"
+		}
+		inst, errs := buildProviderInstance(typ, typ, "PROVIDER_TYPE", legacyProviderFieldPrefix(typ), req, get)
+		return []ProviderInstance{inst}, errs
+	}
+
+	var instances []ProviderInstance
+	var errs []string
+	for i := 1; i <= count; i++ {
+		prefix := fmt.Sprintf("PROVIDER_%d_", i)
+		typ := os.Getenv(prefix + "TYPE")
+		name := os.Getenv(prefix + "NAME")
+		if name == "" {
+			name = typ
+		}
+		inst, instErrs := buildProviderInstance(name, typ, prefix+"TYPE", prefix, req, get)
+		instances = append(instances, inst)
+		errs = append(errs, instErrs...)
+	}
+	return instances, errs
+}
+
+func buildNotifierInstance(name, typ, typeVarName, fieldPrefix string, req, get func(string) string) (NotifierInstance, []string) {
+	inst := NotifierInstance{Name: name, Type: typ}
+	var errs []string
+	switch typ {
+	case "slack":
+		method := slack.Method(req(fieldPrefix + "DELIVERY_METHOD"))
+		cfg := slack.Config{Method: method}
+		switch method {
+		case slack.MethodBotToken:
+			cfg.BotToken = req(fieldPrefix + "BOT_TOKEN")
+			cfg.Target = req(fieldPrefix + "TARGET")
+		case slack.MethodIncomingWebhook:
+			cfg.WebhookURL = req(fieldPrefix + "WEBHOOK_URL")
+		default:
+			if method != "" {
+				errs = append(errs, fmt.Sprintf("%sDELIVERY_METHOD=%q (must be %q or %q)", fieldPrefix, method, slack.MethodBotToken, slack.MethodIncomingWebhook))
+			}
+		}
+		inst.Slack = cfg
+	default:
+		errs = append(errs, fmt.Sprintf("%s=%q (must be %q)", typeVarName, typ, "slack"))
+	}
+	return inst, errs
+}
+
+func loadNotifiers(req, get func(string) string) ([]NotifierInstance, []string) {
+	count, countErr := positiveCount("NOTIFIER_COUNT")
+	if countErr != "" {
+		return nil, []string{countErr}
+	}
+
+	if count == 0 {
+		typ := os.Getenv("NOTIFIER_TYPE")
+		if typ == "" {
+			typ = "slack"
+		}
+		inst, errs := buildNotifierInstance(typ, typ, "NOTIFIER_TYPE", "SLACK_", req, get)
+		return []NotifierInstance{inst}, errs
+	}
+
+	var instances []NotifierInstance
+	var errs []string
+	for i := 1; i <= count; i++ {
+		prefix := fmt.Sprintf("NOTIFIER_%d_", i)
+		typ := os.Getenv(prefix + "TYPE")
+		name := os.Getenv(prefix + "NAME")
+		if name == "" {
+			name = typ
+		}
+		inst, instErrs := buildNotifierInstance(name, typ, prefix+"TYPE", prefix, req, get)
+		instances = append(instances, inst)
+		errs = append(errs, instErrs...)
+	}
+	return instances, errs
 }

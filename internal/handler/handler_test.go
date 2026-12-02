@@ -106,10 +106,13 @@ func newForgejoTestEnv(t *testing.T, ghMux *http.ServeMux) *testEnv {
 	}
 
 	env.handler = &Handler{
-		notifier:     notifier,
-		provider:     &fakeForgejoProvider{clientBaseURL: ghServer.URL},
-		username:     "emmahsax",
-		orgAllowlist: map[string]bool{"acme": true},
+		providers: []providerInstance{{
+			name:         "forgejo",
+			provider:     &fakeForgejoProvider{clientBaseURL: ghServer.URL},
+			username:     "emmahsax",
+			orgAllowlist: map[string]bool{"acme": true},
+		}},
+		notifiers: []notifierInstance{{name: "slack", notifier: notifier}},
 	}
 	return env
 }
@@ -154,10 +157,13 @@ func newTestEnv(t *testing.T, pr provider.PullRequest, commits []provider.Commit
 	}
 
 	h := &Handler{
-		notifier:     notifier,
-		provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
-		username:     "emmahsax",
-		orgAllowlist: map[string]bool{"acme": true},
+		providers: []providerInstance{{
+			name:         "github",
+			provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+			username:     "emmahsax",
+			orgAllowlist: map[string]bool{"acme": true},
+		}},
+		notifiers: []notifierInstance{{name: "slack", notifier: notifier}},
 	}
 
 	env.handler = h
@@ -896,11 +902,14 @@ func newBotTokenTestEnv(t *testing.T, pr provider.PullRequest) (*Handler, *[]sen
 	}
 
 	h := &Handler{
-		notifier:     notifier,
-		threadStore:  newFakeThreadStore(),
-		provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
-		username:     "emmahsax",
-		orgAllowlist: map[string]bool{"acme": true},
+		providers: []providerInstance{{
+			name:         "github",
+			provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+			username:     "emmahsax",
+			orgAllowlist: map[string]bool{"acme": true},
+		}},
+		notifiers:   []notifierInstance{{name: "slack", notifier: notifier, supportsThreading: true}},
+		threadStore: newFakeThreadStore(),
 	}
 
 	return h, &sent, &updates
@@ -1433,5 +1442,312 @@ func TestHandle_Forgejo_LabelUpdated_GenericNotification(t *testing.T) {
 	want := "*<https://forgejo.example.com/acme/widgets/pulls/42|acme/widgets#42> (@emmahsax):* Add widget support\n> *@reviewer1* updated the PR's labels"
 	if env.sent[0] != want {
 		t.Errorf("notification text = %q, want %q", env.sent[0], want)
+	}
+}
+
+// --- Multi-instance providers: GitHub and Forgejo watched simultaneously ---
+
+// newMultiProviderTestEnv wires a Handler with both a fake GitHub provider
+// instance and a fake Forgejo provider instance configured at once,
+// delivering to a single flat (incoming-webhook) Slack notifier.
+func newMultiProviderTestEnv(t *testing.T, ghPR provider.PullRequest, forgejoMux *http.ServeMux) *testEnv {
+	t.Helper()
+
+	ghMux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, ghPR) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/commits", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Commit{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/reviews", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Review{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/issues/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Comment{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Comment{}) })
+	ghServer := httptest.NewServer(ghMux)
+	t.Cleanup(ghServer.Close)
+
+	forgejoServer := httptest.NewServer(forgejoMux)
+	t.Cleanup(forgejoServer.Close)
+
+	env := &testEnv{}
+	slackServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		env.sent = append(env.sent, body.Text)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(slackServer.Close)
+
+	notifier, err := slack.New(slack.Config{Method: slack.MethodIncomingWebhook, WebhookURL: slackServer.URL})
+	if err != nil {
+		t.Fatalf("slack.New() error = %v", err)
+	}
+
+	env.handler = &Handler{
+		providers: []providerInstance{
+			{
+				name:         "github",
+				provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+				username:     "emmahsax",
+				orgAllowlist: map[string]bool{"acme": true},
+			},
+			{
+				name:         "forgejo",
+				provider:     &fakeForgejoProvider{clientBaseURL: forgejoServer.URL},
+				username:     "emmahsax",
+				orgAllowlist: map[string]bool{"acme": true},
+			},
+		},
+		notifiers: []notifierInstance{{name: "slack", notifier: notifier}},
+	}
+	return env
+}
+
+func TestHandle_MultiProvider_GitHubDeliveryRoutesCorrectly(t *testing.T) {
+	ghPR := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	env := newMultiProviderTestEnv(t, ghPR, http.NewServeMux()) // forgejo mux unused by this test
+
+	body := []byte(`{
+		"action": "created",
+		"issue": {"number": 42, "pull_request": {}},
+		"comment": {"user": {"login": "reviewer1"}, "body": "nice", "html_url": "https://github.com/acme/widgets/pull/42#issuecomment-1"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"installation": {"id": 1},
+		"sender": {"login": "reviewer1"}
+	}`)
+
+	if err := env.handler.Handle(context.Background(), "issue_comment", sign(testSecret, body), body); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if len(env.sent) != 1 {
+		t.Fatalf("expected 1 notification via the GitHub instance, got %d: %v", len(env.sent), env.sent)
+	}
+	if !strings.Contains(env.sent[0], "github.com/acme/widgets/pull/42") {
+		t.Errorf("expected the GitHub PR's own URL in the notification, got %q", env.sent[0])
+	}
+}
+
+func TestHandle_MultiProvider_ForgejoDeliveryRoutesCorrectly(t *testing.T) {
+	ghPR := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
+	forgejoMux := http.NewServeMux() // IsSubscribed short-circuits on author match; no routes needed
+	env := newMultiProviderTestEnv(t, ghPR, forgejoMux)
+
+	body := []byte(`{
+		"action": "created",
+		"issue": {"number": 42},
+		"pull_request": {"number": 42, "draft": false, "user": {"login": "emmahsax"}, "html_url": "https://forgejo.example.com/acme/widgets/pulls/42", "title": "Add widget support"},
+		"comment": {"user": {"login": "reviewer1"}, "body": "nice", "html_url": "https://forgejo.example.com/acme/widgets/pulls/42#issuecomment-1"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"sender": {"login": "reviewer1"},
+		"is_pull": true
+	}`)
+
+	if err := env.handler.Handle(context.Background(), "issue_comment", signHex(testForgejoSecret, body), body); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if len(env.sent) != 1 {
+		t.Fatalf("expected 1 notification via the Forgejo instance, got %d: %v", len(env.sent), env.sent)
+	}
+	if !strings.Contains(env.sent[0], "forgejo.example.com/acme/widgets/pulls/42") {
+		t.Errorf("expected the Forgejo PR's own URL in the notification, got %q", env.sent[0])
+	}
+}
+
+func TestHandle_MultiProvider_SignatureMatchingNoInstanceStillRejects(t *testing.T) {
+	ghPR := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}}
+	env := newMultiProviderTestEnv(t, ghPR, http.NewServeMux())
+
+	body := []byte(`{"action":"created"}`)
+	// Neither the GitHub-shaped nor Forgejo-shaped signature format.
+	if err := env.handler.Handle(context.Background(), "issue_comment", "garbage", body); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature, got %v", err)
+	}
+	if len(env.sent) != 0 {
+		t.Errorf("expected no notification, got %v", env.sent)
+	}
+}
+
+// --- Multi-instance notifiers: fan-out to 2 Slack destinations, each with
+// its own independent thread ---
+
+// newMultiNotifierBotTokenTestEnv wires a Handler with one GitHub provider
+// and two bot-token Slack notifier instances, each backed by its own fake
+// Slack server and sharing one in-memory thread store (as production does)
+// — proving thread state stays independent per notifier via key namespacing.
+func newMultiNotifierBotTokenTestEnv(t *testing.T, pr provider.PullRequest) (h *Handler, sentA, sentB *[]sentMessage, updatesA, updatesB *[]sentUpdate) {
+	t.Helper()
+
+	ghMux := http.NewServeMux()
+	writeJSON := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, pr) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/commits", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Commit{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/reviews", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Review{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/issues/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Comment{}) })
+	ghMux.HandleFunc("/repos/acme/widgets/pulls/42/comments", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, []provider.Comment{}) })
+	ghServer := httptest.NewServer(ghMux)
+	t.Cleanup(ghServer.Close)
+
+	newFakeSlackServer := func(sent *[]sentMessage, updates *[]sentUpdate) *httptest.Server {
+		var tsCounter int
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Text     string `json:"text"`
+				ThreadTS string `json:"thread_ts"`
+				TS       string `json:"ts"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+
+			if body.TS != "" {
+				*updates = append(*updates, sentUpdate{ts: body.TS, text: body.Text})
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+				return
+			}
+
+			*sent = append(*sent, sentMessage{text: body.Text, threadTS: body.ThreadTS})
+			ts := body.ThreadTS
+			if ts == "" {
+				tsCounter++
+				ts = fmt.Sprintf("2000.%04d", tsCounter)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ts": ts})
+		}))
+		return server
+	}
+
+	var sA, sB []sentMessage
+	var uA, uB []sentUpdate
+	serverA := newFakeSlackServer(&sA, &uA)
+	t.Cleanup(serverA.Close)
+	serverB := newFakeSlackServer(&sB, &uB)
+	t.Cleanup(serverB.Close)
+
+	notifierA, err := slack.NewForTesting(slack.Config{Method: slack.MethodBotToken, BotToken: "xoxb-a", Target: "C-A"}, serverA.URL, serverA.URL)
+	if err != nil {
+		t.Fatalf("slack.NewForTesting() error = %v", err)
+	}
+	notifierB, err := slack.NewForTesting(slack.Config{Method: slack.MethodBotToken, BotToken: "xoxb-b", Target: "C-B"}, serverB.URL, serverB.URL)
+	if err != nil {
+		t.Fatalf("slack.NewForTesting() error = %v", err)
+	}
+
+	handler := &Handler{
+		providers: []providerInstance{{
+			name:         "github",
+			provider:     &fakeGitHubProvider{clientBaseURL: ghServer.URL},
+			username:     "emmahsax",
+			orgAllowlist: map[string]bool{"acme": true},
+		}},
+		notifiers: []notifierInstance{
+			{name: "notifier-a", notifier: notifierA, supportsThreading: true},
+			{name: "notifier-b", notifier: notifierB, supportsThreading: true},
+		},
+		threadStore: newFakeThreadStore(),
+	}
+	return handler, &sA, &sB, &uA, &uB
+}
+
+func TestHandle_MultiNotifier_FansOutWithIndependentThreads(t *testing.T) {
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	h, sentA, sentB, _, _ := newMultiNotifierBotTokenTestEnv(t, pr)
+
+	comment := []byte(`{
+		"action": "created",
+		"issue": {"number": 42, "pull_request": {}},
+		"comment": {"user": {"login": "reviewer1"}, "body": "first"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"installation": {"id": 1},
+		"sender": {"login": "reviewer1"}
+	}`)
+	if err := h.Handle(context.Background(), "issue_comment", sign(testSecret, comment), comment); err != nil {
+		t.Fatalf("Handle() first comment error = %v", err)
+	}
+
+	if len(*sentA) != 2 {
+		t.Fatalf("notifier A: expected header + reply, got %d: %+v", len(*sentA), *sentA)
+	}
+	if len(*sentB) != 2 {
+		t.Fatalf("notifier B: expected header + reply, got %d: %+v", len(*sentB), *sentB)
+	}
+	if (*sentA)[0].threadTS != "" || (*sentB)[0].threadTS != "" {
+		t.Error("expected both notifiers' header messages to have no thread_ts")
+	}
+
+	// A second event should reply into each notifier's own existing
+	// thread (not create a new header, not cross-reference the other
+	// notifier's thread ts).
+	secondComment := []byte(`{
+		"action": "created",
+		"issue": {"number": 42, "pull_request": {}},
+		"comment": {"user": {"login": "reviewer2"}, "body": "second"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"installation": {"id": 1},
+		"sender": {"login": "reviewer2"}
+	}`)
+	if err := h.Handle(context.Background(), "issue_comment", sign(testSecret, secondComment), secondComment); err != nil {
+		t.Fatalf("Handle() second comment error = %v", err)
+	}
+
+	if len(*sentA) != 3 || len(*sentB) != 3 {
+		t.Fatalf("expected exactly 1 new reply per notifier, got A=%d B=%d", len(*sentA), len(*sentB))
+	}
+	// index 0 is each notifier's own header (threadTS ""); index 1/2 are
+	// its two replies, which must thread against that same header's ts.
+	if (*sentA)[1].threadTS == "" || (*sentA)[2].threadTS != (*sentA)[1].threadTS {
+		t.Errorf("expected notifier A's second reply to thread against its first reply's ts, got %q vs %q", (*sentA)[2].threadTS, (*sentA)[1].threadTS)
+	}
+	if (*sentB)[1].threadTS == "" || (*sentB)[2].threadTS != (*sentB)[1].threadTS {
+		t.Errorf("expected notifier B's second reply to thread against its first reply's ts, got %q vs %q", (*sentB)[2].threadTS, (*sentB)[1].threadTS)
+	}
+}
+
+func TestHandle_MultiNotifier_TitleEditRefreshesBothHeaders(t *testing.T) {
+	pr := provider.PullRequest{Number: 42, Draft: false, Author: provider.User{Login: "emmahsax"}, HTMLURL: "https://github.com/acme/widgets/pull/42", Title: "Add widget support"}
+	h, sentA, sentB, updatesA, updatesB := newMultiNotifierBotTokenTestEnv(t, pr)
+
+	comment := []byte(`{
+		"action": "created",
+		"issue": {"number": 42, "pull_request": {}},
+		"comment": {"user": {"login": "reviewer1"}, "body": "first"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"installation": {"id": 1},
+		"sender": {"login": "reviewer1"}
+	}`)
+	if err := h.Handle(context.Background(), "issue_comment", sign(testSecret, comment), comment); err != nil {
+		t.Fatalf("Handle() comment error = %v", err)
+	}
+
+	edited := []byte(`{
+		"action": "edited",
+		"changes": {"title": {"from": "Add widget support"}},
+		"pull_request": {"number": 42, "draft": false, "title": "Add much better widget support", "user": {"login": "emmahsax"}, "html_url": "https://github.com/acme/widgets/pull/42"},
+		"repository": {"name": "widgets", "owner": {"login": "acme"}},
+		"installation": {"id": 1},
+		"sender": {"login": "emmahsax"}
+	}`)
+	if err := h.Handle(context.Background(), "pull_request", sign(testSecret, edited), edited); err != nil {
+		t.Fatalf("Handle() edited error = %v", err)
+	}
+
+	if len(*updatesA) != 1 || len(*updatesB) != 1 {
+		t.Fatalf("expected 1 chat.update per notifier, got A=%d B=%d", len(*updatesA), len(*updatesB))
+	}
+	want := "*<https://github.com/acme/widgets/pull/42|acme/widgets#42> (@emmahsax):* Add much better widget support"
+	if (*updatesA)[0].text != want || (*updatesB)[0].text != want {
+		t.Errorf("update text A=%q B=%q, want %q", (*updatesA)[0].text, (*updatesB)[0].text, want)
+	}
+	// sentA/sentB[0] is each notifier's header post (its own request
+	// carries no thread_ts); sentA/sentB[1] is the reply that threaded
+	// against it, whose thread_ts is that header's real ts — the value
+	// the chat.update call should target.
+	if (*updatesA)[0].ts != (*sentA)[1].threadTS {
+		t.Errorf("notifier A's update ts = %q, want its own header ts %q", (*updatesA)[0].ts, (*sentA)[1].threadTS)
+	}
+	if (*updatesB)[0].ts != (*sentB)[1].threadTS {
+		t.Errorf("notifier B's update ts = %q, want its own header ts %q", (*updatesB)[0].ts, (*sentB)[1].threadTS)
 	}
 }

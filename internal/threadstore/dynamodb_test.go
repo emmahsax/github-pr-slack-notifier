@@ -78,7 +78,20 @@ func TestDynamoDBStore_GetPropagatesError(t *testing.T) {
 }
 
 func TestKey(t *testing.T) {
-	if got, want := Key("acme", "widgets", 42), "acme/widgets#42"; got != want {
+	if got, want := Key("github", "slack", "acme", "widgets", 42), "github|slack|acme/widgets#42"; got != want {
 		t.Errorf("Key() = %q, want %q", got, want)
+	}
+}
+
+func TestKey_DifferentProvidersOrNotifiersNeverCollide(t *testing.T) {
+	base := Key("github", "slack", "acme", "widgets", 42)
+	otherProvider := Key("forgejo", "slack", "acme", "widgets", 42)
+	otherNotifier := Key("github", "slack-2", "acme", "widgets", 42)
+
+	if base == otherProvider {
+		t.Error("expected different provider names to produce different keys for the same owner/repo#number")
+	}
+	if base == otherNotifier {
+		t.Error("expected different notifier names to produce different keys for the same owner/repo#number")
 	}
 }

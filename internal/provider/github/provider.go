@@ -151,15 +151,21 @@ func (p *Provider) Client(ctx context.Context, authRef string) (provider.Client,
 	if err != nil {
 		return nil, fmt.Errorf("github: invalid installation id %q: %w", authRef, err)
 	}
+
+	var opts []ClientOption
+	if p.cfg.BaseURL != "" {
+		opts = append(opts, WithBaseURL(p.cfg.BaseURL))
+	}
+
 	appJWT, err := AppJWT(p.cfg.AppID, p.cfg.AppPrivateKey, time.Now())
 	if err != nil {
 		return nil, fmt.Errorf("build app jwt: %w", err)
 	}
-	token, err := NewAppClient(appJWT).InstallationToken(ctx, installationID)
+	token, err := NewAppClient(appJWT, opts...).InstallationToken(ctx, installationID)
 	if err != nil {
 		return nil, fmt.Errorf("exchange installation token: %w", err)
 	}
-	return NewInstallationClient(token), nil
+	return NewInstallationClient(token, opts...), nil
 }
 
 var _ provider.Provider = (*Provider)(nil)
