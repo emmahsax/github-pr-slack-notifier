@@ -68,7 +68,7 @@ This document specifies the requirements, subscription/notification semantics, a
 
 ### Scope / Configuration
 
-- **REQ-009**: The set of GitHub organizations watched MUST be configurable (a list).
+- **REQ-009**: The set of organizations watched per configured provider instance MUST be configurable (`org_allowlist`, a list, inside each `git_providers` entry). An empty list MUST be treated as watching no organizations — every event is rejected — not as an unrestricted "watch everything" mode; there is no such unrestricted mode.
 - **REQ-010**: The system is single-user — it notifies only the deploying user. Multi-user support is an explicit non-goal at this time (see Section 12).
 
 ### Cost & Portability Constraints
@@ -212,7 +212,7 @@ Per GUD-005, secret values (`app_private_key`/`webhook_secret`/`token` per `git_
 - **AC-004**: Given a PR the user previously reviewed, When the PR is later merged, Then the user receives a Slack notification, regardless of who merged it.
 - **AC-005**: Given a draft PR the user authored, When a comment is posted on it, Then no Slack notification is sent.
 - **AC-006**: Given a PR the user authored that is converted from draft to ready-for-review, When a label is subsequently added, Then the user receives a Slack notification (draft status is evaluated at the time of the labeling event, not at PR creation).
-- **AC-007**: Given a PR in an organization not in the provider instance's org allowlist, When any triggering event occurs on it, Then no Slack notification is sent (the GitHub App is not installed there, so no event is even received).
+- **AC-007**: Given a PR in an organization not in the provider instance's `org_allowlist`, When a webhook event for it reaches the Lambda, Then the event is rejected by the `org_allowlist` check and no Slack notification is sent. Distinct from an organization the provider isn't installed on/webhooked to at all, where no event reaches the Lambda in the first place — both end in no notification, but for different reasons at different points in the pipeline.
 - **AC-008**: Given the GitHub App is suspended or uninstalled, When any PR activity occurs, Then no webhook is delivered and no notification is sent (kill-switch verification).
 - **AC-009**: Given a webhook request without a valid `X-Hub-Signature-256` matching the configured secret, When it is received by the Lambda Function URL, Then the request is rejected and no GitHub API calls are made.
 - **AC-010**: Given a non-draft PR the user authored, When the PR is merged, Then the user receives a Slack notification, regardless of who merged it and regardless of whether the user also reviewed, committed, or commented.
