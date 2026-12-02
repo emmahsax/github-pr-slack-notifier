@@ -40,20 +40,20 @@ Incoming-webhook delivery can't thread (Slack's incoming webhooks never return a
    - Metadata: Read-only (required by default)
 3. Subscribe to webhook events: `Issue comment`, `Pull request review`, `Pull request review comment`, `Pull request`. `Pull request review comment` is easy to miss — without it, inline diff comments (GitHub's `#discussion_r...` URLs, as opposed to `#issuecomment-...`) and their thread replies never reach the Lambda at all (not a bug to debug — GitHub simply never sends the delivery if the App isn't subscribed).
 4. Webhook URL: the Lambda Function URL, once deployed (see "Deploying"). You can also point it at a placeholder and update it after the first `terraform apply`.
-5. Generate and download a webhook secret and a private key (`.pem`), and take note of the App ID. The Terraform module takes these as a direct sensitive input object (`github = { app_id, app_private_key, webhook_secret }`) rather than reading them from any particular backend itself — store them however your Terraform setup already manages secrets (SSM Parameter Store, encrypted tfvars, etc.) and resolve them to values before passing them to the module. If using SSM, I recommend prefixing parameter names with your GitHub username to keep instances distinct if this is ever deployed for more than one person in the same account, e.g. `/github-pr-slack-notifier/<username>/github-app-private-key`.
+5. Generate and download a webhook secret and a private key (`.pem`), and take note of the App ID. The Terraform module takes these as a direct sensitive input, as one entry of the `git_providers` list (`git_providers = [{ type = "github", app_id, app_private_key, webhook_secret, ... }]`) rather than reading them from any particular backend itself — store them however your Terraform setup already manages secrets (SSM Parameter Store, encrypted tfvars, etc.) and resolve them to values before passing them to the module. If using SSM, I recommend prefixing parameter names with your GitHub username to keep instances distinct if this is ever deployed for more than one person in the same account, e.g. `/github-pr-slack-notifier/<username>/github-app-private-key`.
 6. Install the App on whichever GitHub organization(s)/repositories you want notifications from.
 
 ## Slack setup
 
 Pick one delivery method:
 
-- **Bot token** (`slack.delivery_method = "bot_token"`), recommended if you want threading:
+- **Bot token** (a `notifiers` entry with `delivery_method = "bot_token"`), recommended if you want threading:
   1. Create a Slack channel for your PR notifications (e.g. `#emmahsax-prs`).
   2. Create a Slack App with a bot token scoped to `chat:write`, install it to your workspace, and invite the bot user into that channel.
-  3. Get the channel's ID (right-click the channel → View channel details, or `#channel-name` in a browser URL bar resolves to a `C...` ID) and set `slack.target` to it.
-- **Incoming webhook** (`slack.delivery_method = "incoming_webhook"`): create a Slack incoming webhook for whichever channel you want notifications in. Simpler to set up, but every message is flat (no threading — see "How it works").
+  3. Get the channel's ID (right-click the channel → View channel details, or `#channel-name` in a browser URL bar resolves to a `C...` ID) and set that entry's `target` to it.
+- **Incoming webhook** (a `notifiers` entry with `delivery_method = "incoming_webhook"`): create a Slack incoming webhook for whichever channel you want notifications in. Simpler to set up, but every message is flat (no threading — see "How it works").
 
-Same as the GitHub secrets: pass the resulting token/URL to the module as `slack.credential`, sourced however your Terraform setup manages secrets.
+Same as the GitHub secrets: pass the resulting token/URL to that `notifiers` entry's `bot_token` or `webhook_url` field, sourced however your Terraform setup manages secrets.
 
 ## Building Locally
 
@@ -96,14 +96,19 @@ module "pr_slack_notifier" {
   # bumping versions; nothing enforces the two staying in sync.
   source = "git::https://github.com/emmahsax/github-pr-slack-notifier.git//terraform/module?ref=v0.0.6"
 
-  github = {
+  # git_providers/notifiers are lists — every entry is watched/notified
+  # simultaneously. A single-provider/single-notifier deployment (the
+  # common case) is just a one-element list each; see the design doc's
+  # Configuration Contract for the full per-type field reference (e.g. a
+  # Forgejo entry, or a GitHub Enterprise Server entry via base_url).
+  git_providers = [{
     app_id          = "123456"
     app_private_key = data.aws_ssm_parameter.github_app_private_key.value
+    org_allowlist   = ["my-org"]
+    type            = "github"
+    username        = "emmahsax"
     webhook_secret  = data.aws_ssm_parameter.github_webhook_secret.value
-  }
-
-  github_org_allowlist = ["my-org"]
-  github_username      = "emmahsax"
+  }]
 
   # Optional — see "Providing the Lambda's code" below. Omit lambda_source
   # entirely if you don't have a local build and don't want the module
@@ -119,11 +124,12 @@ module "pr_slack_notifier" {
     zip_path = "${path.module}/../../dist/lambda.zip"
   }
 
-  slack = {
-    credential      = data.aws_ssm_parameter.slack_credential.value
+  notifiers = [{
+    bot_token       = data.aws_ssm_parameter.slack_credential.value
     delivery_method = "bot_token"
     target          = "C0123456789"
-  }
+    type            = "slack"
+  }]
 }
 ```
 
@@ -148,9 +154,9 @@ When either `lambda_source.zip_path` or `lambda_source.github_release_version` i
 - Expect a `Warning: Response body is not recognized as UTF-8` on every `plan`/`apply` where `lambda_source.github_release_version` is set — this is harmless, not a sign anything's wrong. The `hashicorp/http` provider always populates its plain-string `response_body` attribute internally and warns when it isn't valid UTF-8, regardless of which attribute your config actually reads; a zip file's binary bytes essentially never are. This module only ever reads `response_body_base64` (binary-safe), so the warning doesn't reflect any actual problem with the downloaded content.
 - When either mirroring `local_file` resource is created or updated, its `content_base64` diff shows as `(sensitive value)` rather than printing the zip's full base64 content inline — the module wraps it in `sensitive()` since `hashicorp/local` doesn't mark that attribute sensitive itself, and a multi-MB base64 blob inline is large enough that some CI/runner log viewers (e.g. Spacelift) fail to render the plan at all.
 
-The module auto-generates `Description`/`ManagedBy`/`Owner`/`Region` tags (defaulting to an auto-generated sentence, `"IAC"`, `github_username`, and `"us-east-2"` respectively), so a shared/employer account deployment is self-describing without hand-writing ownership prose. That's the whole point of deploying via a visible thin consumer block instead of running this somewhere only you can see: a teammate should be able to find and destroy it without your involvement. Override any of these by setting the same key in the single `tags` variable, e.g. `tags = { Owner = "someone-else", Environment = "Personal" }`. Every taggable resource also gets `Name` and `ResourceType` tags — these two are always accurate to the actual resource and can never be overridden via `tags`, unlike everything else.
+The module auto-generates `Description`/`ManagedBy`/`Owner`/`Region` tags (defaulting to an auto-generated sentence, `"IAC"`, the first `git_providers` entry's username, and `"us-east-2"` respectively), so a shared/employer account deployment is self-describing without hand-writing ownership prose. That's the whole point of deploying via a visible thin consumer block instead of running this somewhere only you can see: a teammate should be able to find and destroy it without your involvement. Override any of these by setting the same key in the single `tags` variable, e.g. `tags = { Owner = "someone-else", Environment = "Personal" }`. Every taggable resource also gets `Name` and `ResourceType` tags — these two are always accurate to the actual resource and can never be overridden via `tags`, unlike everything else.
 
-`function_name` defaults to `"github-pr-slack-notifier-<github_username>"` so multiple people's instances can coexist in one AWS account without colliding. Every other AWS resource name (Lambda function, IAM role, IAM policy, DynamoDB table) has its own override variable (`lambda_function_name`, `iam_role_name`, `thread_store_policy_name`, `thread_store_table_name`) that defaults to a name derived from `function_name` — dash-case for Lambda/DynamoDB, PascalCase for IAM — so the username flows through into the IAM names too by default. Pass any of them explicitly if you want something other than the default.
+`function_name` defaults to `"github-pr-slack-notifier-<username>"` (the first `git_providers` entry's username) so multiple people's instances can coexist in one AWS account without colliding. Every other AWS resource name (Lambda function, IAM role, IAM policy, DynamoDB table) has its own override variable (`lambda_function_name`, `iam_role_name`, `thread_store_policy_name`, `thread_store_table_name`) that defaults to a name derived from `function_name` — dash-case for Lambda/DynamoDB, PascalCase for IAM — so the username flows through into the IAM names too by default. Pass any of them explicitly if you want something other than the default.
 
 After `terraform apply`, take the `function_url` output and set it as the GitHub App's webhook URL.
 

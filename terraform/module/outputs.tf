@@ -4,7 +4,7 @@ output "function_name" {
 }
 
 output "function_url" {
-  description = "Public HTTPS endpoint (auth type NONE — security is enforced inside the Lambda via webhook signature verification, per SEC-002, since GitHub can't do AWS SigV4). Configure this as the GitHub App's webhook URL."
+  description = "Public HTTPS endpoint (auth type NONE — security is enforced inside the Lambda via webhook signature verification, per SEC-002, since neither GitHub nor Forgejo can do AWS SigV4). All configured git_providers entries share this one Function URL — configure it as the webhook URL on each one (each GitHub App's webhook settings, each Forgejo instance's repo/org webhook settings); the Lambda disambiguates an incoming delivery by which configured instance's signature verifies."
   value       = aws_lambda_function_url.this.function_url
 }
 
@@ -14,10 +14,6 @@ output "role_arn" {
 }
 
 output "thread_store_table_name" {
-  description = "DynamoDB table grouping a PR's notifications into one Slack thread. Empty string when slack.delivery_method is \"incoming_webhook\", which can't thread."
-  # nonsensitive() here strips the sensitivity that `var.slack` being marked
-  # sensitive as a whole (variables.tf) would otherwise propagate onto this
-  # output — delivery_method itself isn't a secret, and neither is the
-  # resulting table name/empty-string value, so there's nothing to protect.
-  value = nonsensitive(var.slack.delivery_method) == "bot_token" ? aws_dynamodb_table.this[0].name : ""
+  description = "DynamoDB table grouping a PR's notifications into Slack threads. Empty string when no configured notifiers entry uses bot_token delivery, which can't thread."
+  value       = local.needs_thread_store ? aws_dynamodb_table.this[0].name : ""
 }
