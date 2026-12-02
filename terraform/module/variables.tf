@@ -1,9 +1,3 @@
-variable "function_name" {
-  default     = null
-  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"pr-notifier\", or \"pr-notifier-<resource_name_suffix>\" if var.resource_name_suffix is set (see that variable) — set a suffix if deploying more than one instance of this module into the same AWS account, to avoid a name collision."
-  type        = string
-}
-
 variable "git_providers" {
   description = "Every git-hosting platform instance this deployment watches, simultaneously — at least one required. Each entry's `type` (\"github\" or \"forgejo\") selects which fields apply: github uses app_id/app_private_key/org_allowlist/username/webhook_secret, plus an optional base_url for a GitHub Enterprise Server instance (empty means api.github.com — UNTESTED against a real GHES instance, written from GitHub's documented API base path convention, not verified against a live deployment); forgejo uses base_url (required)/org_allowlist/token/username/webhook_secret. One wide object type covers both since Terraform requires a single uniform schema per list element; unused fields for a given type are simply left at their empty default. `name` is a free-form identifier (defaults to `type` if left empty) used only to namespace thread-store state between instances — never parsed. Marked sensitive as a whole because app_private_key/webhook_secret/token are real secrets — Terraform can't mark sensitivity per-attribute within an object, so this also hides non-secret sibling attributes (app_id, name, org_allowlist, type, username) from plan output by default; locals.tf unwraps the first entry's username via nonsensitive() specifically because it also feeds var.owner's default (GUD-004/GUD-006), in turn used in the Description/Owner tags — resource naming uses the separate, opt-in resource_name_suffix variable instead, not this username."
   sensitive   = true
@@ -39,13 +33,13 @@ variable "git_providers" {
 
 variable "iam_role_name" {
   default     = null
-  description = "Name of the Lambda's IAM role. Defaults to PascalCase(function_name) + \"Role\" (e.g. \"PrNotifierRole\"), matching this repo's IAM naming convention."
+  description = "Name of the Lambda's IAM role. Defaults to PascalCase(resource_name) + \"Role\" (e.g. \"PrNotifierRole\"), matching this repo's IAM naming convention."
   type        = string
 }
 
 variable "lambda_function_name" {
   default     = null
-  description = "Name of the Lambda function. Defaults to function_name as-is."
+  description = "Name of the Lambda function. Defaults to resource_name as-is."
   type        = string
 }
 
@@ -99,9 +93,15 @@ variable "owner" {
   type        = string
 }
 
+variable "resource_name" {
+  default     = null
+  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"pr-notifier\", or \"pr-notifier-<resource_name_suffix>\" if var.resource_name_suffix is set (see that variable) — set a suffix if deploying more than one instance of this module into the same AWS account, to avoid a name collision."
+  type        = string
+}
+
 variable "resource_name_suffix" {
   default     = ""
-  description = "Optional suffix appended to every resource's default name (Lambda, IAM role/policy, DynamoDB table) — e.g. \"emma-sax\" produces \"pr-notifier-emma-sax\" (dash-case) / \"PrNotifierEmmaSaxRole\" (PascalCase). Empty (default) produces bare \"pr-notifier\"/\"PrNotifierRole\". Opt-in rather than automatically derived from a git_providers entry's username (unlike var.owner/the Description/Owner tags) — set this if deploying more than one instance of this module into the same AWS account, to avoid a resource-name collision. Each individual resource's own *_name variable (function_name, lambda_function_name, iam_role_name, thread_store_policy_name, thread_store_table_name) still overrides this suffix entirely for that one resource."
+  description = "Optional suffix appended to every resource's default name (Lambda, IAM role/policy, DynamoDB table) — e.g. \"emma-sax\" produces \"pr-notifier-emma-sax\" (dash-case) / \"PrNotifierEmmaSaxRole\" (PascalCase). Empty (default) produces bare \"pr-notifier\"/\"PrNotifierRole\". Opt-in rather than automatically derived from a git_providers entry's username (unlike var.owner/the Description/Owner tags) — set this if deploying more than one instance of this module into the same AWS account, to avoid a resource-name collision. Each individual resource's own *_name variable (resource_name, lambda_function_name, iam_role_name, thread_store_policy_name, thread_store_table_name) still overrides this suffix entirely for that one resource."
   type        = string
 }
 
@@ -122,12 +122,12 @@ variable "tags" {
 
 variable "thread_store_policy_name" {
   default     = null
-  description = "Name of the IAM inline policy granting the Lambda access to the thread-store DynamoDB table (only created when any notifiers entry uses bot_token delivery). Defaults to PascalCase(function_name) + \"ThreadStorePolicy\"."
+  description = "Name of the IAM inline policy granting the Lambda access to the thread-store DynamoDB table (only created when any notifiers entry uses bot_token delivery). Defaults to PascalCase(resource_name) + \"ThreadStorePolicy\"."
   type        = string
 }
 
 variable "thread_store_table_name" {
   default     = null
-  description = "Name of the DynamoDB table grouping a PR's notifications into one Slack thread (only created when any notifiers entry uses bot_token delivery). Defaults to function_name + \"-threads\"."
+  description = "Name of the DynamoDB table grouping a PR's notifications into one Slack thread (only created when any notifiers entry uses bot_token delivery). Defaults to resource_name + \"-threads\"."
   type        = string
 }

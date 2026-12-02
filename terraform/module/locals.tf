@@ -43,11 +43,11 @@ locals {
   # necessarily a sensible thing to bake into actual AWS resource names.
   name_suffix = var.resource_name_suffix != "" ? "-${var.resource_name_suffix}" : ""
 
-  # function_name defaults to include name_suffix so multiple instances of
+  # resource_name defaults to include name_suffix so multiple instances of
   # this module can coexist in one AWS account without a name collision —
-  # override var.function_name directly if you don't want that, or set
+  # override var.resource_name directly if you don't want that, or set
   # var.resource_name_suffix to just change the suffix.
-  function_name = coalesce(var.function_name, "pr-notifier${local.name_suffix}")
+  resource_name = coalesce(var.resource_name, "pr-notifier${local.name_suffix}")
 
   # Sensible defaults so a shared/employer account deployment is
   # self-describing out of the box (GUD-004) without hand-writing ownership
@@ -72,21 +72,21 @@ locals {
 
   # IAM resource names are PascalCase (e.g. "TerrateamRole", "CustomEC2Policy")
   # while everything else (Lambda, DynamoDB, general resource Name tags) is
-  # dash-case. local.function_name is the one dash-case logical name every resource
+  # dash-case. local.resource_name is the one dash-case logical name every resource
   # name defaults from, so this converts it to PascalCase for the IAM-only
   # defaults below rather than asking consumers to type a second name just
   # to get the default right — var.iam_role_name/var.thread_store_policy_name
   # still let a consumer override it directly if they want something else.
-  pascal_function_name = join("", [for part in split("-", local.function_name) : title(part)])
+  pascal_resource_name = join("", [for part in split("-", local.resource_name) : title(part)])
 
   # Every AWS resource name below has an explicit override variable
   # (default null) that falls back to a sensible name derived from
-  # local.function_name when unset. IAM names include name_suffix via
-  # local.function_name's own default, same reasoning as above.
-  lambda_function_name     = coalesce(var.lambda_function_name, local.function_name)
-  iam_role_name            = coalesce(var.iam_role_name, "${local.pascal_function_name}Role")
-  thread_store_policy_name = coalesce(var.thread_store_policy_name, "${local.pascal_function_name}ThreadStorePolicy")
-  thread_store_table_name  = coalesce(var.thread_store_table_name, "${local.function_name}-threads")
+  # local.resource_name when unset. IAM names include name_suffix via
+  # local.resource_name's own default, same reasoning as above.
+  lambda_function_name     = coalesce(var.lambda_function_name, local.resource_name)
+  iam_role_name            = coalesce(var.iam_role_name, "${local.pascal_resource_name}Role")
+  thread_store_policy_name = coalesce(var.thread_store_policy_name, "${local.pascal_resource_name}ThreadStorePolicy")
+  thread_store_table_name  = coalesce(var.thread_store_table_name, "${local.resource_name}-threads")
 
   # dist/lambda.zip is gitignored and only ever exists on whoever's machine
   # last ran `task build` — it will NOT be present for most people who plan
