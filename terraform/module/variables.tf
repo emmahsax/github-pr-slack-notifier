@@ -1,11 +1,11 @@
 variable "function_name" {
   default     = null
-  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"pr-notifier-<username>\", where <username> is the first configured git_providers entry's username, so multiple people's instances can coexist in one AWS account without a name collision."
+  description = "Base logical name for this deployment. Used directly as the Lambda function name, and to derive default names for every other resource (IAM role/policy, DynamoDB table) — override any of those individually via their own *_name variable below if you don't want the derived default. Defaults to \"pr-notifier\", or \"pr-notifier-<resource_name_suffix>\" if var.resource_name_suffix is set (see that variable) — set a suffix if deploying more than one instance of this module into the same AWS account, to avoid a name collision."
   type        = string
 }
 
 variable "git_providers" {
-  description = "Every git-hosting platform instance this deployment watches, simultaneously — at least one required. Each entry's `type` (\"github\" or \"forgejo\") selects which fields apply: github uses app_id/app_private_key/org_allowlist/username/webhook_secret, plus an optional base_url for a GitHub Enterprise Server instance (empty means api.github.com — UNTESTED against a real GHES instance, written from GitHub's documented API base path convention, not verified against a live deployment); forgejo uses base_url (required)/org_allowlist/token/username/webhook_secret. One wide object type covers both since Terraform requires a single uniform schema per list element; unused fields for a given type are simply left at their empty default. `name` is a free-form identifier (defaults to `type` if left empty) used only to namespace thread-store state between instances — never parsed. Marked sensitive as a whole because app_private_key/webhook_secret/token are real secrets — Terraform can't mark sensitivity per-attribute within an object, so this also hides non-secret sibling attributes (app_id, name, org_allowlist, type, username) from plan output by default; locals.tf unwraps the first entry's username via nonsensitive() specifically because it also feeds the non-sensitive function_name default and Description/Owner tags (GUD-004/GUD-006)."
+  description = "Every git-hosting platform instance this deployment watches, simultaneously — at least one required. Each entry's `type` (\"github\" or \"forgejo\") selects which fields apply: github uses app_id/app_private_key/org_allowlist/username/webhook_secret, plus an optional base_url for a GitHub Enterprise Server instance (empty means api.github.com — UNTESTED against a real GHES instance, written from GitHub's documented API base path convention, not verified against a live deployment); forgejo uses base_url (required)/org_allowlist/token/username/webhook_secret. One wide object type covers both since Terraform requires a single uniform schema per list element; unused fields for a given type are simply left at their empty default. `name` is a free-form identifier (defaults to `type` if left empty) used only to namespace thread-store state between instances — never parsed. Marked sensitive as a whole because app_private_key/webhook_secret/token are real secrets — Terraform can't mark sensitivity per-attribute within an object, so this also hides non-secret sibling attributes (app_id, name, org_allowlist, type, username) from plan output by default; locals.tf unwraps the first entry's username via nonsensitive() specifically because it also feeds var.owner's default (GUD-004/GUD-006), in turn used in the Description/Owner tags — resource naming uses the separate, opt-in resource_name_suffix variable instead, not this username."
   sensitive   = true
   type = list(object({
     app_id          = optional(string, "")
@@ -39,7 +39,7 @@ variable "git_providers" {
 
 variable "iam_role_name" {
   default     = null
-  description = "Name of the Lambda's IAM role. Defaults to PascalCase(function_name) + \"Role\" (e.g. \"GithubPrSlackNotifierRole\"), matching this repo's IAM naming convention."
+  description = "Name of the Lambda's IAM role. Defaults to PascalCase(function_name) + \"Role\" (e.g. \"PrNotifierRole\"), matching this repo's IAM naming convention."
   type        = string
 }
 
@@ -91,6 +91,18 @@ variable "notifiers" {
     condition     = alltrue([for n in var.notifiers : n.delivery_method != "incoming_webhook" || n.webhook_url != ""])
     error_message = "Each incoming_webhook notifiers entry requires webhook_url."
   }
+}
+
+variable "owner" {
+  default     = ""
+  description = "Identifies who owns/deployed this instance, for the auto-generated Owner/Description tags (GUD-004) — not necessarily a git login; any value meaningful to whoever needs to find and contact the deployer (an email, a team name, etc). Defaults to the first configured git_providers entry's username when left empty, since that's the right identity in the common single-deployer case — override when that default doesn't make sense (e.g. the first entry is a Forgejo instance whose username isn't the actual deployer's identity)."
+  type        = string
+}
+
+variable "resource_name_suffix" {
+  default     = ""
+  description = "Optional suffix appended to every resource's default name (Lambda, IAM role/policy, DynamoDB table) — e.g. \"emma-sax\" produces \"pr-notifier-emma-sax\" (dash-case) / \"PrNotifierEmmaSaxRole\" (PascalCase). Empty (default) produces bare \"pr-notifier\"/\"PrNotifierRole\". Opt-in rather than automatically derived from a git_providers entry's username (unlike var.owner/the Description/Owner tags) — set this if deploying more than one instance of this module into the same AWS account, to avoid a resource-name collision. Each individual resource's own *_name variable (function_name, lambda_function_name, iam_role_name, thread_store_policy_name, thread_store_table_name) still overrides this suffix entirely for that one resource."
+  type        = string
 }
 
 variable "tags" {
