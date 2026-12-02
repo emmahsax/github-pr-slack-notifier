@@ -14,4 +14,10 @@ type Config struct {
 	Username string
 	// OrgAllowlist is the set of GitHub organizations this deployment watches (REQ-009).
 	OrgAllowlist map[string]bool
+	// BaseURL overrides the REST API base, e.g. a GitHub Enterprise Server
+	// instance's "https://github.example.com/api/v3". Empty means
+	// api.github.com. Webhook payload shapes, signature format, and event
+	// vocabulary are identical to github.com — only the REST API base
+	// differs for a self-hosted/Enterprise instance.
+	BaseURL string
 }
