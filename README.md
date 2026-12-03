@@ -47,10 +47,10 @@ Configuring more than one GitHub provider instance (a second org under a separat
 
 ## Setting up Forgejo
 
-Forgejo has no GitHub-App-style "installation" concept — it authenticates with a plain personal access token, and webhooks are configured directly on a repository or organization rather than via an installable app.
+Forgejo has no GitHub-App-style "installation" concept — it authenticates with a plain personal access token, and webhooks are configured directly on a repository/organization/system rather than via an installable app.
 
 1. Create a personal access token (Settings → Applications → Generate New Token) scoped to read repository/issue data for whichever org(s)/repo(s) you want notifications from.
-2. Configure a webhook — either per-repository, or once at the organization level to cover every repo in it (Settings → Webhooks, on the org or repo). Create a webhook of type Forgejo. Point it at the Lambda Function URL (see "Deploying"; a placeholder works until the first `terraform apply`), set a webhook secret, and content type JSON. If you're a system admin, you can configure a "System webhook" to apply to all organizations/repositories.
+2. Configure a webhook — either per-repository, once at the organization level to cover every repo in it, or a "System webhook" if you are a system-level admin. Go to Settings → Webhooks, on the org or repo, or system if applicable. Create a webhook of type Forgejo. Point it at the Lambda Function URL (see "Deploying"; a placeholder works until the first `terraform apply`), set a webhook secret, and content type JSON.
 3. Trigger events: this app only acts on `Pull request events` > `Comments`, `Reviews`, `Modification`, `Labels`, `Synchronized`. In addition, select `Issue events` > `Comments`. Everything else is silently ignored. Enable whichever of your Forgejo instance's webhook event checkboxes correspond to those (the exact labels can vary by version); at minimum you need comments, pull requests, and pull request reviews.
 4. The Terraform module takes the base URL, token, and webhook secret as a direct sensitive input, as one entry of the `git_providers` list (`git_providers = [{ type = "forgejo", base_url, token, webhook_secret, username, org_allowlist, ... }]`) — same secrets-handling approach as the GitHub setup above.
 5. Set `org_allowlist` to the organization(s) your webhook(s) cover — same gotcha as GitHub's setup above: an empty list means every event is silently dropped, not unrestricted.
@@ -190,13 +190,13 @@ Each configured `git_providers` entry has its own independent kill switch — st
 
 **For a GitHub provider instance**, uninstall (or suspend) the GitHub App. Two independent paths, for two different scenarios:
 
-- **You still have access** (e.g. leaving with notice)
+- **You still have access** (e.g. leaving with notice, GitHub app is created under your personal GH account you still have access to)
   - Option 1: Suspend or delete the GitHub app yourself from your personal account's App settings (`github.com/settings/apps` → the app → Advanced/Danger Zone). This works regardless of your org membership status, since the App is owned by your personal account, not the org.
   - Option 2: Ask an admin of the GitHub organization to uninstall the GitHub app from the organization (see below)
 - **You don't have access** (e.g. offboarded with no notice)
   - Any remaining org admin goes to `github.com/organizations/<org>/settings/installations`, finds the app, and clicks Configure → Uninstall. This requires no access to your accounts at all — it's the path a teammate uses to shut this off without you.
 
-**For a Forgejo provider instance**, since there's no installable "App" to suspend: delete the webhook (Settings → Webhooks, on whichever org/repo it was configured on) and/or revoke the personal access token (Settings → Applications → Manage Access Tokens) — either one independently stops delivery. A remaining org admin with no access to your account can delete the org-level webhook the same way, without needing your token.
+**For a Forgejo provider instance**, since there's no installable "App" to suspend: delete the webhook (Settings → Webhooks, on whichever org/repo/system it was configured on) and/or revoke the personal access token (Settings → Applications → Manage Access Tokens) — either one independently stops delivery. A remaining org admin with no access to your account can delete the repo/org/system-level webhook the same way, without needing your token.
 
 Any of these paths stops that instance's webhook delivery immediately. No AWS access is required for any of them — the Lambda, DynamoDB table, and IAM role are left idle (negligible cost) until someone runs `terraform destroy` on the consumer block at their convenience; the module's auto-generated `Description`/`Owner` tags (see "Deploying") are what let a teammate find and identify it without asking you anything.
 
