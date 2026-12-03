@@ -15,12 +15,13 @@ This specification describes a personal, self-owned tool for Slack notifications
 
 ## 1. Purpose & Scope
 
-This document specifies the requirements, subscription/notification semantics, architecture, and ownership model for a system that watches GitHub pull requests across one or more configured GitHub organizations and sends the user a Slack notification when a PR they are "subscribed" to (per the rule in Section 3) receives specific activity.
+This document specifies the requirements, subscription/notification semantics, architecture, and ownership model for a system that watches pull requests across one or more configured git-hosting provider instances (GitHub and/or self-hosted Forgejo, simultaneously, see Section 4) and organizations, and sends the user a Slack notification when a PR they are "subscribed" to (per the rule in Section 3) receives specific activity.
 
 **Audience**: anyone deploying or extending this system — the author, or any future implementer (human or AI) building it from scratch.
 
 **Assumptions**:
-- The implementer has access to create a GitHub App under the user's personal GitHub account.
+- For a GitHub provider instance: the implementer has access to create a GitHub App under the user's personal GitHub account.
+- For a Forgejo provider instance: the implementer has access to create a personal access token and configure a webhook (repository-, organization-, or system-level) on that Forgejo instance.
 - The implementer has access to an AWS account and, if deploying into a company's shared account, that company's existing Terraform conventions.
 - The user has a Slack workspace in which to receive notifications.
 - The implementer has access to create a Slack App under the company's Slack organization.
@@ -28,7 +29,7 @@ This document specifies the requirements, subscription/notification semantics, a
 ## 2. Definitions
 
 - **PR**: GitHub Pull Request.
-- **Draft PR**: A PR with GitHub's `draft` flag set to `true`; not yet ready for review.
+- **Draft PR**: A PR with the provider's native `draft` flag set to `true`; not yet ready for review. Both GitHub and Forgejo expose this as a genuine boolean field in their API/webhook payloads (confirmed for Forgejo via its SDK's `PullRequest.Draft` field, `json:"draft"`, and via live testing) — neither relies on a title-prefix convention (e.g. Gitea's historical pre-native-draft-support "WIP:" title convention, which this codebase does not read or need).
 - **Ready-for-review PR**: A PR with `draft: false`.
 - **Subscription**: A user-specific, per-PR state indicating the user should be notified of further activity on that PR. Defined precisely in Section 3.
 - **GitHub App**: A GitHub integration identity (distinct from a personal user account or Personal Access Token) that can be installed on one or more GitHub organizations/repositories with scoped permissions, and can be independently suspended or uninstalled.
@@ -43,7 +44,7 @@ This document specifies the requirements, subscription/notification semantics, a
 - **REQ-001**: A PR is "subscribed" for the user if and only if the user has taken at least one of the following explicit actions on that specific PR: (a) authored it, (b) pushed at least one commit to it, (c) submitted at least one review on it (any review state), (d) posted at least one comment on it (issue comment or review comment).
 - **REQ-002**: Being requested as a reviewer on a PR does NOT, by itself, create a subscription.
 - **REQ-003**: Being @mentioned in a PR's title, body, or any comment does NOT, by itself, create a subscription.
-- **REQ-004**: Subscription state MUST be determined by querying live GitHub API/data at the time of an incoming event. No separate persistent subscription database is required or should be introduced.
+- **REQ-004**: Subscription state MUST be determined by querying live data via the relevant provider's own REST API at the time of an incoming event. No separate persistent subscription database is required or should be introduced.
 
 ### Notification Triggers
 
@@ -80,9 +81,10 @@ This document specifies the requirements, subscription/notification semantics, a
 ### Security / Kill-Switch
 
 - **SEC-001**: The GitHub App MUST be registered under the user's personal GitHub account, not any organization account, so that the user retains independent control (suspend/uninstall) regardless of their org membership status.
-- **SEC-002**: Incoming webhook requests to the Lambda Function URL MUST be authenticated by verifying the GitHub webhook HMAC signature (`X-Hub-Signature-256`) before any processing.
+- **SEC-002**: Incoming webhook requests to the Lambda Function URL MUST be authenticated by verifying the relevant configured provider instance's own webhook HMAC signature before any further processing — GitHub's `X-Hub-Signature-256` (hex SHA-256, `sha256=`-prefixed) or Forgejo's `X-Forgejo-Signature` (hex SHA-256, unprefixed). Each configured instance's own header-extraction and signature-verification MUST be tried together as one pairing, never one instance's header format checked against a different instance's secret — see Section 4's multi-instance subsection for why this matters in practice, not just in theory.
 - **SEC-003**: The deployment into any shared/employer-owned AWS account MUST be discoverable and destroyable by a third party (see GUD-004) without requiring the user's involvement.
 - **SEC-004**: The GitHub App MUST request the minimum permission scope needed (read-only access to pull requests, issues/comments, and repository metadata) and subscribe only to the webhook events needed (`pull_request`, `pull_request_review`, `pull_request_review_comment`, `issue_comment`). Omitting `pull_request_review_comment` specifically means GitHub never delivers inline diff comments (`#discussion_r...` URLs) or their thread replies at all — not a processing bug, a missing subscription; there is no delivery to debug in the GitHub App's "Recent Deliveries" log when this happens, which is itself the diagnostic signal.
+- **SEC-005**: A Forgejo personal access token MUST be scoped to the minimum read access needed (repository/issue/pull-request data) for whichever org(s)/repo(s) it watches, and its webhook(s) MUST subscribe only to the event types this codebase acts on: `Pull request events` → `Comments`/`Reviews`/`Modification`/`Labels`/`Synchronized`, plus `Issue events` → `Comments` (general/PR-level comments arrive via Forgejo's `issue_comment` wire event regardless of whether the underlying issue is a PR — confirmed via `internal/provider/forgejo/payload.go`'s `IssueCommentPayload.IsPull` field and live testing, not inferred). Unlike GitHub's App-installation model, a Forgejo webhook can be configured per-repository, per-organization, or (for a site admin) instance-wide as a "System webhook" — any of these works identically from the Lambda's perspective, since it only ever sees individual HTTP deliveries with no concept of which configuration level originated them; a single `git_providers` entry's one `webhook_secret` MUST be used consistently across every physical webhook feeding it, since the Lambda verifies every delivery against that one configured secret regardless of origin.
 
 ### Ownership & Repo Structure
 
@@ -119,6 +121,22 @@ Delivered by the GitHub App installation. Relevant event types and the fields th
 
 All handlers MUST discard the event early if `pull_request.draft == true` (or, for `issue_comment`, if the referenced PR is a draft — requires fetching the PR object since `issue_comment` payloads do not include `draft`).
 
+### Inbound: Forgejo Webhook → Lambda Function URL
+
+Delivered by a repository-, organization-, or system-level Forgejo webhook (SEC-005) — identified via `X-Forgejo-Event`/`X-Forgejo-Signature` headers, which a real Forgejo delivery sends alongside GitHub/Gitea/Gogs-compatible header names for drop-in tool compatibility (see Section 4's multi-instance subsection and SEC-002). Relevant event types and the fields the handler depends on (per `internal/provider/forgejo/provider.go`):
+
+| Event | Trigger condition consumed | Key fields used |
+|---|---|---|
+| `issue_comment` | `action == "created"`, `is_pull == true` | `pull_request` (embedded in the payload already — unlike GitHub, no follow-up fetch needed), `comment.user.login`, `comment.body`, `comment.html_url`, `repository` |
+| `pull_request_approved` | (event type itself is the verdict — no separate action/state field to check) | `pull_request.draft`, `review.content` (body), `sender.login` — delivered as a review with Forgejo's resolved state `"approved"` |
+| `pull_request_rejected` | same as above | same as above, resolved state `"changes_requested"` |
+| `pull_request_comment` | same as above | same as above, resolved state `"commented"` |
+| `pull_request` | `action == "opened"/"closed"/"reopened"/"edited"/"synchronized"/"label_updated"/"label_cleared"` | `pull_request.draft`, `pull_request.merged`; `action == "synchronized"` carries no head-commit-SHA field at all (confirmed against Forgejo's own server source) — the resulting notification renders without a commit permalink, unlike GitHub's equivalent; `action == "label_updated"/"label_cleared"` carry no label name or add/remove direction at all (also confirmed against Forgejo's own server source) — notified with generic "updated the PR's labels" text rather than GitHub's specific "added/removed the 'X' label" wording |
+
+Forgejo's `"synchronized"` action is translated to GitHub's canonical `"synchronize"` spelling before reaching `internal/handler`, so the handler's action-based routing needs no provider-specific branching (Section 4's multi-instance subsection).
+
+**Known gap (FUT-003)**: Forgejo has no equivalent to GitHub's `pull_request_review_comment` event — inline/diff-specific review comments are not notified for a Forgejo-watched repo, only general issue/PR comments and whole-review verdicts.
+
 ### Outbound: GitHub REST API (via Installation Access Token)
 
 Used to compute subscription state (REQ-001) at event time:
@@ -129,6 +147,18 @@ Used to compute subscription state (REQ-001) at event time:
 | List PR reviews | `GET /repos/{owner}/{repo}/pulls/{pr}/reviews` |
 | List PR issue comments | `GET /repos/{owner}/{repo}/issues/{pr}/comments` |
 | List PR review comments | `GET /repos/{owner}/{repo}/pulls/{pr}/comments` |
+| Fetch PR (for draft status / author) | `GET /repos/{owner}/{repo}/pulls/{pr}` |
+
+### Outbound: Forgejo REST API (via Personal Access Token)
+
+Used identically to the GitHub table above — same purposes, same REQ-001 subscription computation, against `internal/provider.Client`'s same interface. Endpoints per the `forgejo-sdk` dependency (Section 8):
+
+| Purpose | Endpoint (REST) |
+|---|---|
+| List PR commits (check commit authorship) | `GET /repos/{owner}/{repo}/pulls/{pr}/commits` |
+| List PR reviews | `GET /repos/{owner}/{repo}/pulls/{pr}/reviews` |
+| List PR issue comments | `GET /repos/{owner}/{repo}/issues/{pr}/comments` (no pagination support on this one endpoint — Forgejo's API exposes only a since/before time filter here, always a single request) |
+| List PR review comments | No flat equivalent to GitHub's single endpoint — lists every review on the PR (`GET /repos/{owner}/{repo}/pulls/{pr}/reviews`), then fetches each review's own comments individually (`GET /repos/{owner}/{repo}/pulls/{pr}/reviews/{review_id}/comments`) and flattens the results; an N+1 request cost (N = review count) accepted for this notifier's low-volume, per-event usage. |
 | Fetch PR (for draft status / author) | `GET /repos/{owner}/{repo}/pulls/{pr}` |
 
 ### Outbound: Slack
@@ -257,6 +287,7 @@ Per GUD-005, secret values (`app_private_key`/`webhook_secret`/`token` per `git_
 - The previous tool providing this functionality is being canceled at the employer level; the user relies on it heavily and needs continuity.
 - A **webhook-driven** design was chosen over a scheduled poller because GitHub webhook payloads directly identify the triggering action (comment/review/merge/label), avoiding the need to track "since last check" state and diff API responses — this is both simpler to implement and gives near-instant delivery instead of poll-interval latency.
 - A **GitHub App owned by the user personally** (rather than a Personal Access Token, and rather than an App owned by the employer org) was chosen specifically so the kill-switch is independent of the user's org membership: if the user is offboarded, org access revocation alone does not require anyone to remember to also revoke this tool's access — the user can suspend the App themselves at any time, and a teammate can also uninstall it from the org's installed-GitHub-Apps settings without needing the user's cooperation.
+- **A Forgejo provider instance's personal access token and webhook secret follow the same personal-ownership principle**, even though Forgejo has no GitHub-App-style installable identity to suspend: the token is generated under the user's own Forgejo account, not an org-owned credential, so it remains under the user's control regardless of continued employer access — "offboarded with no notice" affects access to the *employer's* systems, not the user's own personal account, which was never tied to employment in the first place. Once the employer's use of a given token/webhook is done (e.g. after offboarding), the recommended practice is to regenerate the token and rotate the webhook secret anyway, specifically because both values land in the employer's Terraform state/secrets backend in plaintext (GUD-005) — rotation invalidates whatever copies remain there, even though nothing in the design makes that copy exploitable on its own once the corresponding webhook(s) are deleted.
 - **No persistent subscription database** was chosen to keep the system stateless and cheap — subscription state is cheap to compute on-demand per event (a handful of GitHub API calls scoped to one PR) and avoids operating a database for a single-user, low-volume tool.
 - The **repo-split (personal repo for code/module, thin consumer block in the employer repo)** balances two competing needs: full portability/ownership (the user keeps the real logic in something they own forever) against team visibility (the employer repo's copy is where teammates already look for "what's running in this AWS account," and Terraform state/PR history there provides the audit trail needed for someone else to find and destroy the resource if the user cannot).
 - The module is **secrets-backend-agnostic** (GUD-005) rather than reading directly from a specific backend like SSM, since different consumers may already have their own secrets-management convention — forcing one specific backend would mean some consumers need to create throwaway resources in that backend just to satisfy the module's interface, instead of passing an already-resolved value straight through.
@@ -268,11 +299,13 @@ Per GUD-005, secret values (`app_private_key`/`webhook_secret`/`token` per `git_
 ## 8. Dependencies & External Integrations
 
 ### External Systems
-- **EXT-001**: GitHub (github.com) — source of all PR/review/comment/label/merge events, via a GitHub App installation and its REST API.
+- **EXT-001**: GitHub (github.com, or a self-hosted GitHub Enterprise Server instance via `base_url` — untested against a real GHES deployment) — one source of PR/review/comment/label/merge events, via a GitHub App installation and its REST API.
 - **EXT-002**: Slack — notification delivery target, via either a bot token or an incoming webhook.
+- **EXT-003**: Forgejo (a self-hosted instance, `base_url` required) — another source of the same category of events, via a personal access token, its REST API, and a repository-, organization-, or system-level webhook. Independently configurable alongside or instead of EXT-001 (Section 4's multi-instance support) — not a fallback or alternative to GitHub, a peer.
 
 ### Third-Party Services
 - **SVC-001**: GitHub Apps platform — provides webhook delivery, installation access tokens, and independent suspend/uninstall control (no additional SLA required beyond GitHub's own).
+- **SVC-002**: Forgejo's webhook + personal access token system — provides the same category of webhook delivery and API access as SVC-001, with no additional SLA beyond the self-hosted instance's own. Independent suspend/uninstall control takes a different shape than GitHub's App model: deleting the webhook and/or revoking the personal access token, rather than uninstalling an app installation — either one independently stops delivery (SEC-005).
 
 ### Infrastructure Dependencies
 - **INF-001**: AWS Lambda — hosts the event handler; must support a Function URL.
@@ -281,15 +314,16 @@ Per GUD-005, secret values (`app_private_key`/`webhook_secret`/`token` per `git_
 - **INF-004**: AWS DynamoDB (on-demand billing) — required only for bot-token delivery, to persist PR → Slack-thread-timestamp state across Lambda invocations (REQ-016). Not created at all for incoming-webhook delivery, which has no thread state to persist.
 
 ### Data Dependencies
-- None beyond live GitHub API responses fetched per-event; no data warehousing or batch data dependency exists.
+- None beyond live responses fetched per-event from whichever provider's REST API is relevant; no data warehousing or batch data dependency exists.
 
 ### Technology Platform Dependencies
 - **PLT-001**: AWS Lambda runtime — Go, compiled to a static `arm64` binary and run via the `provided.al2023` custom runtime (no first-class managed Go runtime exists).
 - **PLT-002**: Terraform — the personal module should avoid provider-version pins tighter than necessary, to stay usable across different consumers' Terraform versions.
 - **PLT-003**: `hashicorp/http` (>= 3.3.0, for binary-safe `response_body_base64`) and `hashicorp/local` (>= 2.0.0, for `local_file`'s `content_base64sha256`) — the module's only non-`aws` provider dependencies. `required_providers` is a static declaration Terraform resolves at `terraform init` time, independent of the `count` gating their actual usage (GUD-008) — every consumer downloads and locks both providers regardless of whether `lambda_source.github_release_version` is ever set, not just the ones who use it. The larger, genuinely conditional cost applies whenever tier (1) or tier (2) (GUD-008) is actually active — a real local build at `lambda_source.zip_path`, or `lambda_source.github_release_version` set — and splits into three distinct effects rather than one. First, whichever tier is active mirrors its zip's bytes into a `local_file` (GUD-008), growing Terraform state size by roughly the zip's size; on a workspace where that `local_file` persists between applies (e.g. a developer's own machine), an apply with unchanged content is a genuine no-op — state holds a current snapshot, not a history, so new bytes simply replace the stored value rather than adding a second copy alongside it. Second, that no-op assumption depends entirely on the mirrored file surviving between applies, which it does NOT on an ephemeral runner: Spacelift and most CI platforms start every run from a fresh checkout, and the mirrored file is gitignored, so on those platforms it's always missing at the start of a plan. `local_file`'s computed hash is unknown until the provider actually writes the file, so Terraform proposes — and performs — an update to `aws_lambda_function` on every single run in that environment, re-uploading identical bytes, regardless of whether the underlying content changed. This effect is specific to `lambda_source.github_release_version` in practice, since `zip_path` only takes effect when a real local build genuinely exists on disk, which normally isn't the case on the same ephemeral runners. Third, `lambda_source.github_release_version` specifically also costs a real network fetch on every single `plan`/`apply` where it's set, even when it hasn't changed, since Terraform data sources re-fetch on every plan rather than caching — this recurs independent of whether the second effect above ends up mattering. A local build via `lambda_source.zip_path` doesn't re-fetch anything (it's a plan-time file read, not a data source). A consumer with a versioned state backend (e.g. S3 bucket versioning) is a further exception where storage does genuinely accumulate across applies even in the non-ephemeral case, since each apply's full-state snapshot bakes in that zip-sized entry even though the live state file itself stays flat. Expect a `Warning: Response body is not recognized as UTF-8` on every `plan`/`apply` where `lambda_source.github_release_version` is set — harmless, not a correctness signal. `hashicorp/http` always populates its plain-string `response_body` attribute internally and warns when it isn't valid UTF-8 regardless of which attribute is actually read; this module only ever reads `response_body_base64` (binary-safe), so the warning doesn't reflect any problem with the downloaded content.
+- **PLT-004**: `codeberg.org/mvdkleijn/forgejo-sdk/forgejo/v4` (currently `v4.0.0`) — the Go dependency behind `internal/provider/forgejo`'s REST API client, a community SDK chosen over hand-rolling HTTP calls (unlike `internal/provider/github`, which is standard-library-only with no `go-github` dependency — an intentional asymmetry, not an inconsistency: GitHub's REST surface this project needs is small enough to hand-roll cheaply, while Forgejo's SDK was already available, actively maintained, and avoided re-deriving request/response shapes for a less-documented API from scratch).
 
 ### Compliance Dependencies
-- None identified. This is a personal productivity tool operating only on the user's own PR activity metadata; it does not process other users' PII beyond GitHub usernames already visible in PR metadata.
+- None identified. This is a personal productivity tool operating only on the user's own PR activity metadata; it does not process other users' PII beyond GitHub/Forgejo usernames already visible in PR metadata.
 
 ## 9. Examples & Edge Cases
 
@@ -317,13 +351,15 @@ Per GUD-005, secret values (`app_private_key`/`webhook_secret`/`token` per `git_
 ## 10. Validation Criteria
 
 - All acceptance criteria in Section 5 pass against recorded/fixture webhook payloads.
-- A manual end-to-end test: install the GitHub App on a personal test repository, open a PR, comment/review/label/merge it, and confirm Slack delivery matches Section 3's rules exactly, including negative cases (draft PRs, mention-only, review-request-only).
-- Suspending or uninstalling the GitHub App immediately stops all notification delivery (AC-008), verified manually before relying on it as a real kill-switch.
+- A manual end-to-end test: install the GitHub App on a personal test repository, open a PR, comment/review/label/merge it, and confirm Slack delivery matches Section 3's rules exactly, including negative cases (draft PRs, mention-only, review-request-only). **Done** — confirmed working against a real GitHub App/repo.
+- The same manual end-to-end test, repeated against a real Forgejo instance (webhook + personal access token, across multiple organizations). **Done** — confirmed working, and this testing is specifically what surfaced and led to fixing the webhook header-disambiguation bug (Section 4's multi-instance subsection, SEC-002): a real Forgejo delivery's cross-vendor-compatible headers caused a GitHub-configured-first instance to extract the wrong provider's header format. Not caught by unit tests against fixture payloads alone, since those never model the real HTTP header set a live delivery carries — a concrete argument for keeping this live-instance validation step rather than treating recorded fixtures as sufficient on their own.
+- Suspending or uninstalling the GitHub App immediately stops all notification delivery (AC-008), verified manually before relying on it as a real kill-switch. For a Forgejo instance, the equivalent is deleting its webhook(s) and/or revoking its personal access token (SEC-005) — same verification approach.
 - The Terraform consumer block in an employer's repository plans/applies cleanly through that repository's normal review process, with no changes required inside the personal module itself.
 
 ## 11. Related Specifications / Further Reading
 
 - GitHub Apps documentation: webhook event types, JWT-to-installation-token exchange flow — consult GitHub's own developer docs directly.
+- Forgejo's own documentation: webhook event types and payload shapes, personal access token scopes — consult the specific self-hosted instance's documentation/version directly, since webhook UI labels and available event granularity are confirmed to vary by version (Section 4, SEC-005).
 
 ## 12. Future Improvements (Not Implemented)
 
